@@ -1,0 +1,1377 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Before-run type check: mistakes in how a program's steps are wired
+//! together that are visible in the source.
+//!
+//! Every error names a line that is certain to fail when it runs. Without
+//! this pass the failure comes only when the line is reached, which in an
+//! agent program can be many commands and model calls in.
+//!
+//! 1. **Unknown name.** A read of a name that no assignment, parameter,
+//!    `def`, or import binds in an enclosing scope, that an earlier call in
+//!    the session did not bind, and that is not a builtin.
+//! 2. **Unknown field.** `x.field` (read or assigned) where `x` holds a
+//!    record of a class the program defines and the class has no such field.
+//! 3. **Call shape.** A call to one of the program's own functions or record
+//!    classes with too many arguments, an unknown keyword, the same argument
+//!    twice, or a required one missing.
+//! 4. **Argument type.** An argument whose type is visible, passed to a
+//!    parameter or field annotated with a type that does not accept it.
+//!
+//! The pass matches names and declared types and infers nothing else. A
+//! value's type is visible only when it is:
+//!
+//! - a literal (`"text"`, `3`, `None`, `[...]`, `{...}`);
+//! - a record constructor call, `R(...)`;
+//! - `model.ask(..., output=R)` where `R` names a record or a union of
+//!   records;
+//! - a host builtin whose result is one typed record (`run`, `stat`, ...);
+//! - a call to one of the program's functions with a return annotation (the
+//!   runtime checks it when the function returns);
+//! - a field of a record whose class declares the field's type;
+//! - a parameter annotated with a record, or a variable whose every
+//!   assignment in its scope is one of the record sources above, all of the
+//!   same type.
+//!
+//! Anything else is unknown, and an unknown value is never an error: an
+//! unannotated parameter, a loop variable, a value from a dict. Whether a
+//! value's content is right (the fix works, the answer is true) is not a
+//! type question; that stays with the checks made while the program runs
+//! (`expect=`, `run_tests`, `ensure`).
+//!
+//! Linear in the program. Linked modules get checks 2 to 4; the linker has
+//! already checked their names (`stone_modules`).
+
+use std::collections::{HashMap, HashSet};
+
+use nu_protocol::{shell_error::generic::GenericError, ShellError};
+
+use crate::stone_ast::{
+    at_statement, locate_in, AssignTarget, Block, Call, Expr, FunctionDef, ImportKind,
+    LiteralValue, Program, RecordDef, Stmt, StoneType, TypeExpr,
+};
+use crate::stone_errors::{
+    is_builtin_error_type, is_host_only_error_type, rejected_error_type_message,
+};
+use crate::stone_eval::stone_builtin_names;
+use crate::stone_record_access::{for_each_child, host_record_result, HOST_RECORD_TYPES};
+
+/// Names that are always readable and that no statement binds: type names,
+/// the model, and the JSON spellings of True, False, and None.
+const AMBIENT_NAMES: &[&str] = &[
+    "model", "get", "items", "keys", "values", "isinstance", "true", "false", "null", "str", "int",
+    "float", "bool", "list", "dict", "tuple", "set", "type", "object", "Any", "List", "Dict",
+    "Optional", "Union", "Literal", "Model", "Record", "BaseModel",
+];
+
+fn is_ambient_name(name: &str) -> bool {
+    AMBIENT_NAMES.contains(&name)
+        || stone_builtin_names().contains(&name)
+        || is_builtin_error_type(name)
+        || is_host_only_error_type(name)
+        || rejected_error_type_message(name).is_some()
+        || HOST_RECORD_TYPES.contains(&name)
+}
+
+/// What a value is known to be.
+#[derive(Clone, PartialEq)]
+enum Kind {
+    None,
+    Bool,
+    Int,
+    Float,
+    Str,
+    List,
+    Dict,
+    /// A record of this class, or of one of the classes in this union.
+    Record(String),
+}
+
+impl Kind {
+    fn shown(&self) -> String {
+        match self {
+            Kind::None => "None".to_string(),
+            Kind::Bool => "a bool".to_string(),
+            Kind::Int => "an int".to_string(),
+            Kind::Float => "a float".to_string(),
+            Kind::Str => "a str".to_string(),
+            Kind::List => "a list".to_string(),
+            Kind::Dict => "a dict".to_string(),
+            Kind::Record(name) => format!("a record of type {name}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Known {
+    kind: Kind,
+    /// How the kind is known, for the error message. Empty for a literal.
+    origin: String,
+}
+
+impl Known {
+    fn literal(kind: Kind) -> Option<Known> {
+        Some(Known {
+            kind,
+            origin: String::new(),
+        })
+    }
+
+    /// `a str` or `a Fix record (its annotation says ...)`.
+    fn shown(&self) -> String {
+        if self.origin.is_empty() {
+            self.kind.shown()
+        } else {
+            format!("{} ({})", self.kind.shown(), self.origin)
+        }
+    }
+}
+
+/// Variables known to hold a record, in one scope.
+type Env = HashMap<String, Known>;
+
+/// One binding of a name in a scope.
+enum Binding<'a> {
+    /// `name = value`.
+    Value(&'a Expr),
+    /// `def name`.
+    Def,
+    /// `from lib import name`.
+    Import,
+    /// A loop variable, an unpacking, `with ... as`, `except ... as`, `+=`.
+    Other,
+}
+
+/// The names the statements of one scope bind, one entry per binding. Does
+/// not descend into functions (scopes of their own) or linked modules.
+fn scope_bindings<'a>(statements: &'a [Stmt], out: &mut Vec<(&'a str, Binding<'a>)>) {
+    for statement in statements {
+        match statement {
+            Stmt::Assign {
+                target: AssignTarget::Name(name),
+                value,
+            } => out.push((name, Binding::Value(value))),
+            Stmt::Assign { target, .. } | Stmt::AugAssign { target, .. } => {
+                target_names(target, out)
+            }
+            Stmt::For { targets, body, .. } => {
+                out.extend(targets.iter().map(|name| (name.as_str(), Binding::Other)));
+                scope_bindings(body, out);
+            }
+            Stmt::While { body, .. } => scope_bindings(body, out),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                scope_bindings(then_branch, out);
+                scope_bindings(else_branch, out);
+            }
+            Stmt::With { target, body, .. } => {
+                if let Some(name) = target {
+                    out.push((name, Binding::Other));
+                }
+                scope_bindings(body, out);
+            }
+            Stmt::Try { body, handlers } => {
+                scope_bindings(body, out);
+                for handler in handlers {
+                    if let Some(name) = &handler.name {
+                        out.push((name, Binding::Other));
+                    }
+                    scope_bindings(&handler.body, out);
+                }
+            }
+            Stmt::FunctionDef(function) => out.push((&function.name, Binding::Def)),
+            Stmt::Import { names, .. } => {
+                out.extend(names.iter().map(|import| (import.local.as_str(), Binding::Import)));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn target_names<'a>(target: &'a AssignTarget, out: &mut Vec<(&'a str, Binding<'a>)>) {
+    match target {
+        AssignTarget::Name(name) => out.push((name, Binding::Other)),
+        AssignTarget::Tuple(names) => {
+            out.extend(names.iter().map(|name| (name.as_str(), Binding::Other)))
+        }
+        AssignTarget::Unpack(targets) => {
+            for target in targets {
+                target_names(target, out);
+            }
+        }
+        // `x[k] = v` and `x.f = v` read x; they do not bind it.
+        AssignTarget::Subscript { .. } | AssignTarget::Attribute { .. } | AssignTarget::Expr(_) => {}
+    }
+}
+
+/// What the whole program declares, collected before the walk.
+struct Facts<'a> {
+    /// Record classes of the program and its linked modules, by name.
+    records: HashMap<&'a str, &'a RecordDef>,
+    /// Top-level aliases that name a union of records, with the members.
+    unions: HashMap<&'a str, Vec<&'a str>>,
+    /// Functions a call can name: the program's top-level functions,
+    /// imported module functions under their local names, and module
+    /// functions under their qualified names.
+    functions: HashMap<&'a str, &'a FunctionDef>,
+    /// Names readable from anywhere in the program: top-level bindings,
+    /// record classes, and what earlier calls in the session bound.
+    globals: HashSet<&'a str>,
+    /// For each local variable of some function, that function's name.
+    locals_of: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Facts<'a> {
+    fn collect(program: &'a Program, session: &'a [String]) -> Facts<'a> {
+        let mut facts = Facts {
+            records: HashMap::new(),
+            unions: HashMap::new(),
+            functions: HashMap::new(),
+            globals: session.iter().map(String::as_str).collect(),
+            locals_of: HashMap::new(),
+        };
+        let mut imports = Vec::new();
+        facts.declarations(&program.statements, true, &mut imports);
+        for statement in program.statements.iter() {
+            if let Stmt::Module(module) = statement {
+                facts.declarations(&module.body, false, &mut imports);
+            }
+        }
+        for (local, qualified) in imports {
+            if let Some(function) = facts.functions.get(qualified.as_str()).copied() {
+                facts.functions.insert(local, function);
+            }
+        }
+
+        // A name that is also assigned as a variable at the top level means
+        // two things; leave it unchecked.
+        let mut bindings = Vec::new();
+        scope_bindings(&program.statements, &mut bindings);
+        let mut assigned: HashMap<&str, usize> = HashMap::new();
+        for (name, binding) in &bindings {
+            facts.globals.insert(name);
+            if matches!(binding, Binding::Value(_) | Binding::Other) {
+                *assigned.entry(name).or_default() += 1;
+            }
+        }
+        facts.functions.retain(|name, _| !assigned.contains_key(name));
+        facts.records.retain(|name, _| !assigned.contains_key(name));
+        facts.unions.retain(|name, members| {
+            assigned.get(name).copied().unwrap_or(1) == 1
+                && members.iter().all(|member| !assigned.contains_key(member))
+        });
+        // A union is of records this pass knows.
+        let records = &facts.records;
+        facts
+            .unions
+            .retain(|_, members| members.iter().all(|member| records.contains_key(member)));
+
+        collect_locals(&program.statements, &mut facts.locals_of);
+        facts
+    }
+
+    /// Record classes, record unions, and functions declared at the top
+    /// level of the program (`main`) or of one linked module.
+    fn declarations(
+        &mut self,
+        statements: &'a [Stmt],
+        main: bool,
+        imports: &mut Vec<(&'a str, String)>,
+    ) {
+        for statement in statements {
+            match statement {
+                Stmt::RecordDef(record) => {
+                    self.records.insert(&record.name, record);
+                    self.globals.insert(&record.name);
+                }
+                Stmt::FunctionDef(function)
+                    if function.error_base.is_none()
+                        && function.stage.is_none()
+                        && !function.is_async =>
+                {
+                    self.functions.insert(&function.name, function);
+                }
+                Stmt::Assign {
+                    target: AssignTarget::Name(name),
+                    value: value @ Expr::BitOr { .. },
+                } => {
+                    let mut members = Vec::new();
+                    if union_members(value, &mut members) {
+                        self.unions.insert(name, members);
+                    }
+                }
+                Stmt::Import { module, names } => {
+                    for import in names {
+                        if main {
+                            self.globals.insert(&import.local);
+                        }
+                        if import.kind == ImportKind::Function {
+                            imports.push((&import.local, format!("{module}.{}", import.name)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn is_record_type(&self, name: &str) -> bool {
+        self.records.contains_key(name) || self.unions.contains_key(name)
+    }
+}
+
+fn union_members<'a>(expr: &'a Expr, members: &mut Vec<&'a str>) -> bool {
+    match expr {
+        Expr::Name(name) => {
+            members.push(name);
+            true
+        }
+        Expr::BitOr { left, right } => union_members(left, members) && union_members(right, members),
+        _ => false,
+    }
+}
+
+/// Note, for every function at any depth, which function each local
+/// variable belongs to (the first one found).
+fn collect_locals<'a>(statements: &'a [Stmt], locals_of: &mut HashMap<&'a str, &'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::FunctionDef(function) => {
+                let mut bindings = Vec::new();
+                scope_bindings(&function.body, &mut bindings);
+                for (name, binding) in bindings {
+                    if !matches!(binding, Binding::Def) {
+                        locals_of.entry(name).or_insert(&function.name);
+                    }
+                }
+                collect_locals(&function.body, locals_of);
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                collect_locals(body, locals_of)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_locals(then_branch, locals_of);
+                collect_locals(else_branch, locals_of);
+            }
+            Stmt::Try { body, handlers } => {
+                collect_locals(body, locals_of);
+                for handler in handlers {
+                    collect_locals(&handler.body, locals_of);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn check_program(program: &Program, session: &[String]) -> Result<(), ShellError> {
+    let facts = Facts::collect(program, session);
+    let mut checker = Checker {
+        facts: &facts,
+        scopes: Vec::new(),
+        check_names: true,
+    };
+    let env = checker.scope_env(&program.statements, &Env::new(), Env::new());
+    checker
+        .check_block(&program.statements, &env)
+        .map_err(|error| locate_in(error, &program.origin))
+}
+
+struct Checker<'a> {
+    facts: &'a Facts<'a>,
+    /// Names bound by the enclosing functions, lambdas, and comprehensions,
+    /// innermost last. The top level is `facts.globals`.
+    scopes: Vec<HashSet<String>>,
+    /// False inside a linked module, whose names the linker checked.
+    check_names: bool,
+}
+
+impl<'a> Checker<'a> {
+    fn is_local(&self, name: &str) -> bool {
+        self.scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    /// What this scope's variables are known to hold. `outer` is what the
+    /// enclosing scopes know; `params` is what this scope's parameters are.
+    fn scope_env(&self, statements: &[Stmt], outer: &Env, params: Env) -> Env {
+        let mut bindings = Vec::new();
+        scope_bindings(statements, &mut bindings);
+        let mut sources: HashMap<&str, Vec<Option<Known>>> = HashMap::new();
+        for (name, binding) in &bindings {
+            let source = match binding {
+                Binding::Value(value) => self.record_source(value),
+                _ => None,
+            };
+            sources.entry(name).or_default().push(source);
+        }
+
+        let mut env = outer.clone();
+        for name in sources.keys() {
+            env.remove(*name);
+        }
+        for (name, known) in params {
+            if !sources.contains_key(name.as_str()) {
+                env.insert(name, known);
+            }
+        }
+        for (name, sources) in sources {
+            if let [Some(first), rest @ ..] = sources.as_slice() {
+                if rest
+                    .iter()
+                    .all(|other| other.as_ref().is_some_and(|other| other.kind == first.kind))
+                {
+                    env.insert(name.to_string(), first.clone());
+                }
+            }
+        }
+        env
+    }
+
+    /// The record an expression is known to produce, whatever the variables
+    /// hold: a constructor, a typed model answer, a host result, or a call
+    /// to a function annotated to return a record.
+    fn record_source(&self, expr: &Expr) -> Option<Known> {
+        match expr {
+            Expr::Call(call) if !self.is_local(&call.name) => {
+                if self.facts.records.contains_key(call.name.as_str()) {
+                    return Some(Known {
+                        kind: Kind::Record(call.name.clone()),
+                        origin: format!("it is built by `{}(...)`", call.name),
+                    });
+                }
+                if let Some(function) = self.facts.functions.get(call.name.as_str()) {
+                    return match self.return_kind(function)? {
+                        kind @ Kind::Record(_) => Some(Known {
+                            origin: format!(
+                                "`{}()` is annotated to return {}",
+                                call.name,
+                                return_text(function)
+                            ),
+                            kind,
+                        }),
+                        _ => None,
+                    };
+                }
+                host_record_result(&call.name).map(|ty| Known {
+                    kind: Kind::Record(ty.to_string()),
+                    origin: format!("`{}()` returns one", call.name),
+                })
+            }
+            Expr::MethodCall { method, named, .. } if method == "ask" => {
+                named.iter().find_map(|(keyword, value)| match (keyword.as_str(), value) {
+                    ("output", Expr::Name(ty))
+                        if self.facts.is_record_type(ty) && !self.is_local(ty) =>
+                    {
+                        Some(Known {
+                            kind: Kind::Record(ty.clone()),
+                            origin: format!("`.ask(output={ty})` returns one"),
+                        })
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// What a function returns, when its annotation says. The runtime
+    /// checks the annotation when the function returns.
+    fn return_kind(&self, function: &FunctionDef) -> Option<Kind> {
+        if let Some(check) = &function.return_check {
+            return self.kind_of_type(check);
+        }
+        match function.return_type {
+            StoneType::Str => Some(Kind::Str),
+            StoneType::Int => Some(Kind::Int),
+            StoneType::Bool => Some(Kind::Bool),
+            StoneType::List => Some(Kind::List),
+            StoneType::None => Some(Kind::None),
+            _ => None,
+        }
+    }
+
+    /// The kind every value of a declared type has. `float` has none: an
+    /// int is accepted as a float.
+    fn kind_of_type(&self, ty: &TypeExpr) -> Option<Kind> {
+        match ty {
+            TypeExpr::Str => Some(Kind::Str),
+            TypeExpr::Int => Some(Kind::Int),
+            TypeExpr::Bool => Some(Kind::Bool),
+            TypeExpr::None => Some(Kind::None),
+            TypeExpr::List(_) => Some(Kind::List),
+            TypeExpr::Dict(_) => Some(Kind::Dict),
+            TypeExpr::Named(name) if self.facts.is_record_type(name) => {
+                Some(Kind::Record(name.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// What the value of `expr` is known to be.
+    fn known(&self, expr: &Expr, env: &Env) -> Option<Known> {
+        match expr {
+            Expr::None => Known::literal(Kind::None),
+            Expr::Bool(_) => Known::literal(Kind::Bool),
+            Expr::Int(_) => Known::literal(Kind::Int),
+            Expr::Float(_) => Known::literal(Kind::Float),
+            Expr::String(_) | Expr::FormattedString(_) => Known::literal(Kind::Str),
+            Expr::List(_) | Expr::ListComprehension { .. } => Known::literal(Kind::List),
+            Expr::Record(_) | Expr::DictComprehension { .. } => Known::literal(Kind::Dict),
+            Expr::Neg(inner) => match inner.as_ref() {
+                Expr::Int(_) => Known::literal(Kind::Int),
+                Expr::Float(_) => Known::literal(Kind::Float),
+                _ => None,
+            },
+            Expr::Name(name) => env.get(name).cloned(),
+            Expr::Attribute { value, attr } => {
+                let Kind::Record(ty) = self.known(value, env)?.kind else {
+                    return None;
+                };
+                let record = self.facts.records.get(ty.as_str())?;
+                let field = record.fields.iter().find(|field| field.name == *attr)?;
+                Some(Known {
+                    kind: self.kind_of_type(&field.ty)?,
+                    origin: format!(
+                        "`{ty}.{attr}` is declared `{}`",
+                        type_text(&field.ty)
+                    ),
+                })
+            }
+            Expr::Call(call) => self.record_source(expr).or_else(|| {
+                if self.is_local(&call.name) {
+                    return None;
+                }
+                let function = self.facts.functions.get(call.name.as_str())?;
+                Some(Known {
+                    kind: self.return_kind(function)?,
+                    origin: format!(
+                        "`{}()` is annotated to return {}",
+                        call.name,
+                        return_text(function)
+                    ),
+                })
+            }),
+            Expr::MethodCall { .. } => self.record_source(expr),
+            _ => None,
+        }
+    }
+
+    fn check_block(&mut self, block: &Block, env: &Env) -> Result<(), ShellError> {
+        for (offset, statement) in block.located() {
+            self.check_statement(statement, env)
+                .map_err(|error| at_statement(error, offset))?;
+        }
+        Ok(())
+    }
+
+    fn check_statement(&mut self, statement: &Stmt, env: &Env) -> Result<(), ShellError> {
+        match statement {
+            Stmt::Assign { target, value } | Stmt::AugAssign { target, value, .. } => {
+                self.check_target(target, env)?;
+                self.check_expr(value, env)
+            }
+            Stmt::For { iter, body, .. } => {
+                self.check_expr(iter, env)?;
+                self.check_block(body, env)
+            }
+            Stmt::While { condition, body } => {
+                self.check_expr(condition, env)?;
+                self.check_block(body, env)
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr(condition, env)?;
+                self.check_block(then_branch, env)?;
+                self.check_block(else_branch, env)
+            }
+            Stmt::With { context, body, .. } => {
+                self.check_expr(context, env)?;
+                self.check_block(body, env)
+            }
+            Stmt::Try { body, handlers } => {
+                self.check_block(body, env)?;
+                for handler in handlers {
+                    self.check_block(&handler.body, env)?;
+                }
+                Ok(())
+            }
+            Stmt::FunctionDef(function) => self.check_function(function, env),
+            Stmt::Raise(Some(value)) | Stmt::Return(Some(value)) | Stmt::Expr(value) => {
+                self.check_expr(value, env)
+            }
+            Stmt::Module(module) => {
+                let check_names = std::mem::replace(&mut self.check_names, false);
+                let module_env = self.scope_env(&module.body, &Env::new(), Env::new());
+                let result = self
+                    .check_block(&module.body, &module_env)
+                    .map_err(|error| locate_in(error, &module.origin));
+                self.check_names = check_names;
+                result
+            }
+            Stmt::Import { .. }
+            | Stmt::RecordDef(_)
+            | Stmt::Raise(None)
+            | Stmt::Return(None)
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::Pass => Ok(()),
+        }
+    }
+
+    fn check_function(&mut self, function: &FunctionDef, env: &Env) -> Result<(), ShellError> {
+        // Defaults and decorator arguments are evaluated where the def runs.
+        for param in &function.params {
+            if let Some(default) = &param.default {
+                self.check_expr(default, env)?;
+            }
+        }
+        if let Some(stage) = &function.stage {
+            for expr in [
+                Some(&stage.evidence),
+                stage.name.as_ref(),
+                stage.goal.as_ref(),
+                stage.inputs.as_ref(),
+                stage.agent_loop.as_ref(),
+                stage.repair.as_ref(),
+                stage.max_attempts.as_ref(),
+                stage.max_actions.as_ref(),
+                stage.checkpoint.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.check_expr(expr, env)?;
+            }
+        }
+        // The constructor of an error class has no body of its own.
+        if function.error_base.is_some() {
+            return Ok(());
+        }
+
+        let mut bindings = Vec::new();
+        scope_bindings(&function.body, &mut bindings);
+        let mut names = bindings
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect::<HashSet<_>>();
+        names.extend(function.params.iter().map(|param| param.name.clone()));
+        names.extend(function.scope.locals.iter().cloned());
+        self.scopes.push(names);
+
+        let mut outer = env.clone();
+        let mut params = Env::new();
+        for param in &function.params {
+            outer.remove(&param.name);
+            if let Some(TypeExpr::Named(ty)) = &param.check {
+                if self.facts.is_record_type(ty) || HOST_RECORD_TYPES.contains(&ty.as_str()) {
+                    params.insert(
+                        param.name.clone(),
+                        Known {
+                            kind: Kind::Record(ty.clone()),
+                            origin: format!("its annotation says `{}: {ty}`", param.name),
+                        },
+                    );
+                }
+            }
+        }
+        let inner = self.scope_env(&function.body, &outer, params);
+        let result = self
+            .check_block(&function.body, &inner)
+            .map_err(|error| locate_in(error, &function.origin));
+        self.scopes.pop();
+        result
+    }
+
+    fn check_target(&mut self, target: &AssignTarget, env: &Env) -> Result<(), ShellError> {
+        match target {
+            AssignTarget::Name(_) | AssignTarget::Tuple(_) => Ok(()),
+            AssignTarget::Unpack(targets) => {
+                for target in targets {
+                    self.check_target(target, env)?;
+                }
+                Ok(())
+            }
+            AssignTarget::Subscript { value, index } => {
+                self.check_target_base(value, env)?;
+                self.check_expr(index, env)
+            }
+            AssignTarget::Attribute { value, attr } => {
+                self.check_target_base(value, env)?;
+                if let AssignTarget::Name(name) = value.as_ref() {
+                    if let Some(known) = env.get(name) {
+                        self.check_field(known, name, attr)?;
+                    }
+                }
+                Ok(())
+            }
+            AssignTarget::Expr(expr) => self.check_expr(expr, env),
+        }
+    }
+
+    /// `x` in `x[k] = v` or `x.f = v` is read, not bound.
+    fn check_target_base(&mut self, target: &AssignTarget, env: &Env) -> Result<(), ShellError> {
+        match target {
+            AssignTarget::Name(name) => self.check_name(name),
+            other => self.check_target(other, env),
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, env: &Env) -> Result<(), ShellError> {
+        match expr {
+            Expr::Name(name) => self.check_name(name)?,
+            Expr::Attribute { value, attr } => {
+                if let Some(known) = self.known(value, env) {
+                    self.check_field(&known, &shown_expr(value), attr)?;
+                }
+            }
+            Expr::Call(call) => self.check_call(call, env)?,
+            _ => {}
+        }
+        let mut result = Ok(());
+        for_each_child(expr, &mut |child, bound| {
+            if result.is_err() {
+                return;
+            }
+            if bound.is_empty() {
+                result = self.check_expr(child, env);
+            } else {
+                // Comprehension targets and lambda parameters.
+                let mut inner = env.clone();
+                for name in bound {
+                    inner.remove(name);
+                }
+                self.scopes.push(bound.iter().cloned().collect());
+                result = self.check_expr(child, &inner);
+                self.scopes.pop();
+            }
+        });
+        result
+    }
+
+    fn check_name(&self, name: &str) -> Result<(), ShellError> {
+        if !self.check_names
+            || self.is_local(name)
+            || self.facts.globals.contains(name)
+            || is_ambient_name(name)
+        {
+            return Ok(());
+        }
+        let hint = match self.facts.locals_of.get(name) {
+            Some(function) => format!(
+                "`{name}` is a variable of `{function}()`, and a function's variables are not visible outside it: return it from `{function}()` and pass it to the code that needs it"
+            ),
+            None => {
+                let mut candidates = self
+                    .scopes
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .chain(self.facts.globals.iter().map(|name| name.to_string()))
+                    .collect::<Vec<_>>();
+                candidates.sort();
+                candidates.dedup();
+                match crate::stone_correction::nearest_names(name, &candidates).as_slice() {
+                    [] => "Assign it before this line, pass it in as a parameter, or import it"
+                        .to_string(),
+                    nearest => format!(
+                        "Did you mean {}? Otherwise assign it before this line, pass it in as a parameter, or import it",
+                        nearest
+                            .iter()
+                            .map(|candidate| format!("`{candidate}`"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ),
+                }
+            }
+        };
+        Err(type_error(format!(
+            "unknown name `{name}`: nothing this code can see defines it: no assignment, parameter, `def`, or import, and no value kept from an earlier call in this session (open files and other handles are not kept). {hint}"
+        )))
+    }
+
+    /// `shown.attr` on a value known to be a record: the class must declare
+    /// the field. Host results are not checked (their fields are not
+    /// declared in the program).
+    fn check_field(&self, known: &Known, shown: &str, attr: &str) -> Result<(), ShellError> {
+        let Kind::Record(ty) = &known.kind else {
+            return Ok(());
+        };
+        // The classes the value may be: the members of a union, or one.
+        let classes: Vec<&str> = match self.facts.unions.get(ty.as_str()) {
+            Some(members) => members.clone(),
+            None => vec![ty.as_str()],
+        };
+        let mut fields: Vec<&str> = Vec::new();
+        for class in classes {
+            // Not a class the program declares (a host result).
+            let Some(record) = self.facts.records.get(class) else {
+                return Ok(());
+            };
+            for field in &record.fields {
+                if field.name == attr {
+                    return Ok(());
+                }
+                if !fields.contains(&field.name.as_str()) {
+                    fields.push(&field.name);
+                }
+            }
+        }
+        let fields = if fields.is_empty() {
+            "none".to_string()
+        } else {
+            fields.join(", ")
+        };
+        Err(type_error(format!(
+            "`{shown}.{attr}`: `{shown}` holds {}, and record `{ty}` has no field `{attr}`; its fields are: {fields}",
+            known.shown()
+        )))
+    }
+
+    fn check_call(&self, call: &Call, env: &Env) -> Result<(), ShellError> {
+        if self.is_local(&call.name) {
+            return Ok(());
+        }
+        if let Some(record) = self.facts.records.get(call.name.as_str()) {
+            return self.check_constructor(call, record, env);
+        }
+        if let Some(function) = self.facts.functions.get(call.name.as_str()) {
+            return self.check_arguments(call, function, env);
+        }
+        Ok(())
+    }
+
+    /// The rules of a call to a user function (`invoke_function_frame`).
+    fn check_arguments(
+        &self,
+        call: &Call,
+        function: &FunctionDef,
+        env: &Env,
+    ) -> Result<(), ShellError> {
+        let name = &call.name;
+        let params = &function.params;
+        let signature = || {
+            format!(
+                "`def {name}({})`",
+                params
+                    .iter()
+                    .map(|param| param.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        if call.positional.len() > params.len() {
+            return Err(type_error(format!(
+                "{name}() accepts at most {} positional argument(s), got {}; it is {}",
+                params.len(),
+                call.positional.len(),
+                signature()
+            )));
+        }
+        let mut supplied: Vec<Option<&Expr>> = vec![None; params.len()];
+        for (index, value) in call.positional.iter().enumerate() {
+            supplied[index] = Some(value);
+        }
+        for (keyword, value) in &call.named {
+            let Some(index) = params.iter().position(|param| param.name == *keyword) else {
+                let available = params
+                    .iter()
+                    .map(|param| param.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(type_error(format!(
+                    "{name}() got unexpected keyword argument `{keyword}`; accepted parameters: {available}"
+                )));
+            };
+            if supplied[index].is_some() {
+                return Err(type_error(format!(
+                    "{name}() got multiple values for argument `{keyword}`; it is {}",
+                    signature()
+                )));
+            }
+            supplied[index] = Some(value);
+        }
+        for (param, argument) in params.iter().zip(supplied) {
+            let Some(argument) = argument else {
+                if param.default.is_none() {
+                    return Err(type_error(format!(
+                        "{name}() missing required argument `{}`; it is {}. Pass `{}`, or give the parameter a default in the definition",
+                        param.name,
+                        signature(),
+                        param.name
+                    )));
+                }
+                continue;
+            };
+            let Some(known) = self.known(argument, env) else {
+                continue;
+            };
+            let mismatch = stone_type_mismatch(&known.kind, param.ty)
+                || param
+                    .check
+                    .as_ref()
+                    .is_some_and(|check| self.type_mismatch(&known.kind, check));
+            if mismatch {
+                let expected = match &param.check {
+                    Some(check) => type_text(check),
+                    None => stone_type_text(param.ty).to_string(),
+                };
+                return Err(type_error(format!(
+                    "{name}() argument `{}` expected {expected}, got {}{}",
+                    param.name,
+                    known.shown(),
+                    record_hint(&known.kind, param.check.as_ref(), self.facts)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules of a record constructor (`stone_records::construct`).
+    fn check_constructor(&self, call: &Call, record: &RecordDef, env: &Env) -> Result<(), ShellError> {
+        let name = &record.name;
+        let fields = &record.fields;
+        let field_names = || {
+            if fields.is_empty() {
+                return "none".to_string();
+            }
+            fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if call.positional.len() > fields.len() {
+            return Err(type_error(format!(
+                "{name}() takes {} field value(s) but {} positional argument(s) were given; its fields are: {}",
+                fields.len(),
+                call.positional.len(),
+                field_names()
+            )));
+        }
+        let mut supplied: Vec<Option<&Expr>> = vec![None; fields.len()];
+        for (index, value) in call.positional.iter().enumerate() {
+            supplied[index] = Some(value);
+        }
+        for (keyword, value) in &call.named {
+            let Some(index) = fields.iter().position(|field| field.name == *keyword) else {
+                return Err(type_error(format!(
+                    "{name}() got an unexpected field `{keyword}`; its fields are: {}",
+                    field_names()
+                )));
+            };
+            if supplied[index].is_some() {
+                return Err(type_error(format!("{name}() got field `{keyword}` more than once")));
+            }
+            supplied[index] = Some(value);
+        }
+        let missing = fields
+            .iter()
+            .zip(&supplied)
+            .filter(|(field, value)| value.is_none() && field.default.is_none())
+            .map(|(field, _)| field.name.as_str())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(type_error(format!(
+                "{name}() is missing required field(s): {}",
+                missing.join(", ")
+            )));
+        }
+        for (field, argument) in fields.iter().zip(supplied) {
+            let Some(known) = argument.and_then(|argument| self.known(argument, env)) else {
+                continue;
+            };
+            if self.type_mismatch(&known.kind, &field.ty) {
+                return Err(type_error(format!(
+                    "{name}() field {}: expected {}, got {}{}",
+                    field.name,
+                    type_text(&field.ty),
+                    known.shown(),
+                    record_hint(&known.kind, Some(&field.ty), self.facts)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// True when no value of `kind` is accepted where `ty` is declared
+    /// (`stone_records::check`). False whenever that is not certain.
+    fn type_mismatch(&self, kind: &Kind, ty: &TypeExpr) -> bool {
+        match ty {
+            TypeExpr::Any | TypeExpr::Literal(_) => false,
+            TypeExpr::Str => *kind != Kind::Str,
+            TypeExpr::Int => *kind != Kind::Int,
+            TypeExpr::Float => !matches!(kind, Kind::Int | Kind::Float),
+            TypeExpr::Bool => *kind != Kind::Bool,
+            TypeExpr::None => *kind != Kind::None,
+            TypeExpr::List(_) => *kind != Kind::List,
+            TypeExpr::Dict(_) => *kind != Kind::Dict,
+            TypeExpr::Union(members) => members.iter().all(|member| self.type_mismatch(kind, member)),
+            TypeExpr::Model => true,
+            TypeExpr::Named(name) => self.named_mismatch(kind, name),
+        }
+    }
+
+    /// A value of `kind` where the record class, record union, or host
+    /// result type `name` is declared. Any other name (an alias, a type an
+    /// earlier call in the session defined) is not checked.
+    fn named_mismatch(&self, kind: &Kind, name: &str) -> bool {
+        let expected: Vec<&str> = if let Some(members) = self.facts.unions.get(name) {
+            members.clone()
+        } else if self.facts.records.contains_key(name) || HOST_RECORD_TYPES.contains(&name) {
+            vec![name]
+        } else {
+            return false;
+        };
+        match kind {
+            // The value is one of these classes; it fits when any of them
+            // is expected.
+            Kind::Record(actual) => {
+                let actual: Vec<&str> = match self.facts.unions.get(actual.as_str()) {
+                    Some(members) => members.clone(),
+                    None => vec![actual.as_str()],
+                };
+                actual.iter().all(|class| !expected.contains(class))
+            }
+            _ => true,
+        }
+    }
+}
+
+/// True when no value of `kind` passes a simple annotation
+/// (`ensure_runtime_type`). `dict` accepts a record's plain form, and the
+/// attempt types are not values this pass knows.
+fn stone_type_mismatch(kind: &Kind, ty: StoneType) -> bool {
+    match ty {
+        StoneType::Str => *kind != Kind::Str,
+        StoneType::Int => *kind != Kind::Int,
+        StoneType::Float => !matches!(kind, Kind::Int | Kind::Float),
+        StoneType::Bool => *kind != Kind::Bool,
+        StoneType::List => *kind != Kind::List,
+        StoneType::None => *kind != Kind::None,
+        StoneType::Record => !matches!(kind, Kind::Dict | Kind::Record(_)),
+        _ => false,
+    }
+}
+
+fn stone_type_text(ty: StoneType) -> &'static str {
+    match ty {
+        StoneType::Str => "str",
+        StoneType::Int => "int",
+        StoneType::Float => "float",
+        StoneType::Bool => "bool",
+        StoneType::List => "list",
+        StoneType::None => "None",
+        StoneType::Record => "dict",
+        _ => "Any",
+    }
+}
+
+fn type_text(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Any => "Any".to_string(),
+        TypeExpr::Str => "str".to_string(),
+        TypeExpr::Int => "int".to_string(),
+        TypeExpr::Float => "float".to_string(),
+        TypeExpr::Bool => "bool".to_string(),
+        TypeExpr::None => "None".to_string(),
+        TypeExpr::List(element) => match element.as_ref() {
+            TypeExpr::Any => "list".to_string(),
+            element => format!("list[{}]", type_text(element)),
+        },
+        TypeExpr::Dict(element) => match element.as_ref() {
+            TypeExpr::Any => "dict".to_string(),
+            element => format!("dict[str, {}]", type_text(element)),
+        },
+        TypeExpr::Literal(values) => format!(
+            "Literal[{}]",
+            values
+                .iter()
+                .map(|value| match value {
+                    LiteralValue::Str(text) => format!("{text:?}"),
+                    LiteralValue::Int(number) => number.to_string(),
+                    LiteralValue::Bool(true) => "True".to_string(),
+                    LiteralValue::Bool(false) => "False".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        TypeExpr::Union(members) => members.iter().map(type_text).collect::<Vec<_>>().join(" | "),
+        TypeExpr::Named(name) => name.clone(),
+        TypeExpr::Model => "Model".to_string(),
+    }
+}
+
+fn return_text(function: &FunctionDef) -> String {
+    match &function.return_check {
+        Some(check) => type_text(check),
+        None => stone_type_text(function.return_type).to_string(),
+    }
+}
+
+/// The fix for a dict passed where a record is declared, as the runtime
+/// gives it.
+fn record_hint(kind: &Kind, expected: Option<&TypeExpr>, facts: &Facts) -> String {
+    match (kind, expected) {
+        (Kind::Dict, Some(TypeExpr::Named(name))) if facts.records.contains_key(name.as_str()) => {
+            format!("; build the record with `{name}(field=value, ...)`")
+        }
+        _ => String::new(),
+    }
+}
+
+/// `fix` or `fix.report`, for a message; `value` for anything else.
+fn shown_expr(expr: &Expr) -> String {
+    match expr {
+        Expr::Name(name) => name.clone(),
+        Expr::Attribute { value, attr } => format!("{}.{attr}", shown_expr(value)),
+        _ => "value".to_string(),
+    }
+}
+
+fn type_error(detail: String) -> ShellError {
+    ShellError::Generic(
+        GenericError::new_internal("Stone admission error", detail)
+            .with_code("stone_admission_error")
+            .with_help("Correct the source before evaluating it; no Stone statement was run."),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::stone_admission::validate_program;
+    use crate::stone_ast::{error_location_of, lower_source};
+    use nu_protocol::ShellError;
+
+    fn check_in_session(source: &str, session: &[&str]) -> Result<(), String> {
+        let program = lower_source(source).expect("lower");
+        let session = session.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        validate_program(&program, &session).map_err(|error| match error {
+            ShellError::Generic(error) => {
+                let line = error_location_of(&error)
+                    .map(|frame| frame["line"].to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                format!("{} [{}] line {line}: {}", error.code, error.help.clone().unwrap_or_default(), error.msg)
+            }
+            other => format!("{other:?}"),
+        })
+    }
+
+    fn check(source: &str) -> Result<(), String> {
+        check_in_session(source, &[])
+    }
+
+    fn assert_rejected(cases: &[(&str, &str)]) {
+        for (source, needle) in cases {
+            let error = check(source).expect_err(source);
+            assert!(
+                error.starts_with("stone_admission_error") && error.contains(needle),
+                "{source}\n  expected: {needle}\n  got: {error}"
+            );
+        }
+    }
+
+    fn assert_accepted(cases: &[&str]) {
+        for source in cases {
+            check(source).unwrap_or_else(|error| panic!("{source}\n  {error}"));
+        }
+    }
+
+    const TYPES: &str = "class Fix(Record):\n    files: list[str]\n    why: str = \"\"\n\nclass Evidence(Record):\n    snippets: list[str]\n    fix: Fix\n\n";
+
+    #[test]
+    fn a_read_of_an_undefined_name_is_rejected_before_the_run() {
+        assert_rejected(&[
+            // In a function that is never called, after an effect.
+            ("def child():\n    return undefined_name + 1\nrun([\"true\"])", "line 2: unknown name `undefined_name`"),
+            ("print(total)", "unknown name `total`"),
+            ("items = [1]\nprint(itms)", "Did you mean `items`?"),
+            // Another function's variable.
+            (
+                "def explore():\n    found = [1]\n    return 1\ndef fix():\n    return found\n",
+                "`found` is a variable of `explore()`",
+            ),
+            ("d[\"k\"] = 1", "unknown name `d`"),
+            ("f = lambda x: x + y", "unknown name `y`"),
+            ("xs = [a for a in range(3) if a > b]", "unknown name `b`"),
+            ("def f(x=missing):\n    return x", "unknown name `missing`"),
+            ("print(f\"{who}\")", "unknown name `who`"),
+        ]);
+    }
+
+    #[test]
+    fn names_that_something_binds_are_accepted() {
+        assert_accepted(&[
+            // Module variables, defined after the function that reads them.
+            "def f():\n    return LIMIT + 1\nLIMIT = 3\nemit(f())",
+            // Parameters, loop variables, with and except targets, nested defs.
+            "def f(a, b=1):\n    for i, j in enumerate([a]):\n        b += i + j\n    try:\n        fail(\"x\")\n    except Exception as error:\n        b = str(error)\n    def inner():\n        return a\n    return [b, inner]",
+            // Closures, lambdas, comprehensions.
+            "def outer(n):\n    def inner(m):\n        return n + m\n    return [inner(k) for k in range(n) if k]\nf = lambda x, y: x + y\nemit({k: v for k, v in [[1, 2]]})",
+            // Assigned in one branch only: the runtime decides.
+            "if len([1]) > 0:\n    x = 1\nprint(x)",
+            // Builtins, types, error types, the model, JSON spellings.
+            "class Plan(Record):\n    steps: list[str]\ndef f(v):\n    if isinstance(v, (str, int, RunResult, Plan, ValueError)):\n        return model.ask(\"q\", output=list[Plan])\n    return [true, false, null, Optional[Plan], Literal[\"a\"]]",
+            // An unknown call keeps its own message.
+            "x = 1\nx += 1\nemit(x)",
+        ]);
+        // What an earlier call in the session bound.
+        check_in_session("emit(rows)", &["rows"]).expect("session name");
+        let error = check("emit(rows)").expect_err("no session");
+        assert!(error.contains("unknown name `rows`"), "{error}");
+    }
+
+    #[test]
+    fn a_field_the_record_class_does_not_have_is_rejected_before_the_run() {
+        let cases = [
+            ("def f(pack: Evidence):\n    return pack.passages[0]\n", "`pack.passages`: `pack` holds a record of type Evidence (its annotation says `pack: Evidence`), and record `Evidence` has no field `passages`; its fields are: snippets, fix"),
+            ("fix = Fix(files=[])\nemit(fix.reason)", "record `Fix` has no field `reason`; its fields are: files, why"),
+            ("def f(m):\n    fix = m.ask(\"q\", output=Fix)\n    return fix.file", "`.ask(output=Fix)` returns one"),
+            // Through a declared field, and on assignment.
+            ("def f(pack: Evidence):\n    return pack.fix.reason", "`pack.fix.reason`"),
+            ("fix = Fix(files=[])\nfix.reason = \"x\"", "record `Fix` has no field `reason`"),
+            // The result of a function annotated to return a record.
+            ("def make() -> Fix:\n    return Fix(files=[])\nemit(make().reason)", "`make()` is annotated to return Fix"),
+            ("def make() -> Fix:\n    return Fix(files=[])\nfix = make()\nemit(fix.reason)", "record `Fix` has no field `reason`"),
+        ];
+        for (body, needle) in cases {
+            assert_rejected(&[(&format!("{TYPES}{body}"), needle)]);
+        }
+        // A union: the field must be in no member.
+        assert_rejected(&[(
+            "class A(Record):\n    kind: Literal[\"a\"]\n    x: int\nclass B(Record):\n    kind: Literal[\"b\"]\n    y: int\nU = A | B\ndef f(m):\n    u = m.ask(\"q\", output=U)\n    return u.z",
+            "record `U` has no field `z`; its fields are: kind, x, y",
+        )]);
+    }
+
+    #[test]
+    fn fields_are_left_alone_when_the_record_is_not_certain() {
+        let cases = [
+            "def f(pack: Evidence):\n    return [pack.snippets, pack.fix.files, pack.fix.why]",
+            // Reassigned, so it may hold anything.
+            "def f(pack: Evidence):\n    pack = other(pack)\n    return pack.passages\ndef other(p):\n    return p",
+            "fix = Fix(files=[])\nif len(fix.files) == 0:\n    fix = run([\"true\"])\nemit(fix.stdout)",
+            // Unannotated, a host result, a loop variable.
+            "def f(pack):\n    return pack.passages",
+            "r = run([\"true\"])\nemit(r.whatever)",
+            "fix = Fix(files=[])\nemit([fix.reason for fix in [{}]])",
+        ];
+        for body in cases {
+            assert_accepted(&[&format!("{TYPES}{body}")]);
+        }
+        assert_accepted(&[
+            "class A(Record):\n    kind: Literal[\"a\"]\n    x: int\nclass B(Record):\n    kind: Literal[\"b\"]\n    y: int\nU = A | B\ndef f(m):\n    u = m.ask(\"q\", output=U)\n    return [u.kind, u.x, u.y]",
+        ]);
+    }
+
+    #[test]
+    fn a_call_with_the_wrong_arguments_is_rejected_before_the_run() {
+        let functions = "def fix(understanding, attempts, note=\"\"):\n    return understanding\n";
+        let cases = [
+            ("print(\"effect\")\nfix(\"u\")", "line 4: fix() missing required argument `attempts`; it is `def fix(understanding, attempts, note)`"),
+            ("fix(\"u\", 1, \"n\", 4)", "fix() accepts at most 3 positional argument(s), got 4"),
+            ("fix(\"u\", attempt=1)", "fix() got unexpected keyword argument `attempt`; accepted parameters: understanding, attempts, note"),
+            ("fix(\"u\", 1, understanding=\"v\")", "fix() got multiple values for argument `understanding`"),
+            // Inside a function that is never called.
+            ("def main():\n    return fix()", "line 4: fix() missing required argument `understanding`"),
+        ];
+        for (body, needle) in cases {
+            assert_rejected(&[(&format!("{functions}{body}"), needle)]);
+        }
+        let cases = [
+            ("Fix()", "Fix() is missing required field(s): files"),
+            ("Fix(files=[], reason=\"x\")", "Fix() got an unexpected field `reason`; its fields are: files, why"),
+            ("Fix([], \"w\", 3)", "Fix() takes 2 field value(s) but 3 positional argument(s) were given"),
+            ("Fix([], files=[])", "Fix() got field `files` more than once"),
+        ];
+        for (body, needle) in cases {
+            assert_rejected(&[(&format!("{TYPES}{body}"), needle)]);
+        }
+    }
+
+    #[test]
+    fn calls_the_pass_cannot_resolve_are_left_alone() {
+        assert_accepted(&[
+            "def fix(a, b=1):\n    return a\nfix(1)\nfix(1, 2)\nfix(a=1, b=2)\nfix(b=2, a=1)",
+            // A local or a parameter with the function's name is another value.
+            "def fix(a):\n    return a\ndef main(fix):\n    return fix()\ndef other():\n    fix = lambda: 1\n    return fix()",
+            // Rebound at the top level: the name means two things.
+            "def fix(a):\n    return a\nfix = len\n",
+            // Passed as a value and called later.
+            "def fix(a):\n    return a\nsteps = [fix]\nemit(steps[0](1))",
+        ]);
+        // A function an earlier call in the session defined.
+        check_in_session("emit(prior())", &["prior"]).expect("session function");
+    }
+
+    #[test]
+    fn a_visibly_wrong_argument_type_is_rejected_before_the_run() {
+        let steps = "def compose(pack: Evidence, limit: int = 3, tags: list[str] = None, note: Optional[str] = None) -> str:\n    return \"\"\ndef make_fix() -> Fix:\n    return Fix(files=[])\ndef label() -> str:\n    return \"\"\ndef count(n: int, ratio: float = 1.0):\n    return n\n";
+        let cases = [
+            ("compose(\"just text\")", "compose() argument `pack` expected Evidence, got a str"),
+            ("compose({\"snippets\": []})", "expected Evidence, got a dict; build the record with `Evidence(field=value, ...)`"),
+            ("compose(None)", "expected Evidence, got None"),
+            // The wrong record, as a variable, a call, and a parameter.
+            ("fix = make_fix()\ncompose(fix)", "expected Evidence, got a record of type Fix (`make_fix()` is annotated to return Fix)"),
+            ("compose(make_fix())", "expected Evidence, got a record of type Fix"),
+            ("def step(fix: Fix):\n    return compose(fix)", "got a record of type Fix (its annotation says `fix: Fix`)"),
+            ("def step(m):\n    fix = m.ask(\"q\", output=Fix)\n    return compose(fix)", "`.ask(output=Fix)` returns one"),
+            ("compose(run([\"true\"]))", "got a record of type RunResult (`run()` returns one)"),
+            // Scalars and containers.
+            ("def step(pack: Evidence):\n    return compose(pack, \"3\")", "compose() argument `limit` expected int, got a str"),
+            ("def step(pack: Evidence):\n    return compose(pack, tags=\"a\")", "argument `tags` expected list, got a str"),
+            ("def step(pack: Evidence):\n    return compose(pack, note=3)", "argument `note` expected str | None, got an int"),
+            ("count(label())", "count() argument `n` expected int, got a str (`label()` is annotated to return str)"),
+            ("count(1.5)", "argument `n` expected int, got a float"),
+            ("def step(pack: Evidence):\n    return count(pack.snippets)", "got a list (`Evidence.snippets` is declared `list[str]`)"),
+            // Record fields.
+            ("Fix(files=\"a.py\")", "Fix() field files: expected list[str], got a str"),
+            ("Evidence(snippets=[], fix={\"files\": []})", "Evidence() field fix: expected Fix, got a dict; build the record with `Fix(field=value, ...)`"),
+        ];
+        for (body, needle) in cases {
+            assert_rejected(&[(&format!("{TYPES}{steps}{body}"), needle)]);
+        }
+    }
+
+    #[test]
+    fn arguments_whose_type_is_not_visible_are_left_alone() {
+        let steps = "def compose(pack: Evidence, limit: int = 3, note: Optional[str] = None, extra: dict = None) -> str:\n    return \"\"\ndef make() -> Evidence:\n    return Evidence(snippets=[], fix=Fix(files=[]))\ndef count(n: int, ratio: float = 1.0, kind: Literal[\"a\", \"b\"] = \"a\"):\n    return n\ndef anything(x):\n    return x\n";
+        let cases = [
+            // The right types.
+            "compose(make(), 2, \"n\")\ncompose(pack=make(), note=None)\ncount(1, 2)\ncount(-1, 2.5, \"b\")",
+            "pack = make()\ncompose(pack, extra={\"k\": 1})\ncount(len(pack.snippets))",
+            "def step(pack: Evidence, m):\n    return compose(pack, note=pack.fix.why)",
+            // Unknown values: unannotated parameters, results of other calls,
+            // dict items, variables assigned more than one kind of thing.
+            "def step(pack, n, rows):\n    return [compose(pack, n), compose(anything(1)), count(rows[0]), count(rows[0][\"n\"])]",
+            "x = make()\nif len(x.snippets) == 0:\n    x = Fix(files=[])\ncompose(x)",
+            "for pack in [make()]:\n    compose(pack)",
+            // A union accepts any member.
+            "class A(Record):\n    kind: Literal[\"a\"]\nclass B(Record):\n    kind: Literal[\"b\"]\nU = A | B\ndef take(u: U, v: A | None = None):\n    return u\ndef pick(m):\n    u = m.ask(\"q\", output=U)\n    return [take(A(kind=\"a\")), take(u), take(B(kind=\"b\"), None), take(u, A(kind=\"a\"))]",
+        ];
+        for body in cases {
+            assert_accepted(&[&format!("{TYPES}{steps}{body}")]);
+        }
+    }
+
+    #[test]
+    fn the_repository_example_programs_pass() {
+        for source in [
+            include_str!("../../../examples/scripts/standard_stage_agent.stone"),
+            include_str!("../../../examples/scripts/standard_attempt_agent_v15.stone"),
+            include_str!("../../../examples/scripts/hello.stone"),
+        ] {
+            let program = lower_source(source).expect("lower");
+            super::check_program(&program, &[]).expect("example program");
+        }
+    }
+}

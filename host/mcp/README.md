@@ -23,7 +23,7 @@ explicit guest protocol command, not part of normal task/eval handling.
 Stone top-level value and function bindings also persist across warm eval calls,
 so agents can bind expensive intermediate data once and reuse it in the next
 call. Large emitted values are returned as a compact peek by default; use
-`head`/`tail`/`len` summaries or set `allow_large_output` to force the full
+`first`/`last`/`len` summaries or set `allow_large_output` to force the full
 value. Open file handles remain task-owned and are not carried across calls.
 Set `WAYMARK_STONE_MCP_BACKEND=subprocess` for one-shot debugging.
 Runtime state comes from Stone itself: call `stone_call` with `state` for cwd,
@@ -86,7 +86,7 @@ python3 host/mcp/dogfood_waymark.py --exec --task 'Inspect docs and make one sma
 ```
 
 The default dogfood prompt tells Codex to use Stone first, reuse warm-session
-bindings, summarize large values with `len`/`head`/`tail`, and use
+bindings, summarize large values with `len`/`first`/`last`, and use
 `escape_linux` only with an explicit reason.
 
 ## Smoke

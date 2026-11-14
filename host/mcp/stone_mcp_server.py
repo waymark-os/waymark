@@ -59,13 +59,6 @@ HELP_TABLE: dict[str, dict[str, Any]] = {
         "effects": [],
         "example": "sample = first(rows, 5)",
     },
-    "head": {
-        "name": "head",
-        "signature": "head(values: list, count: int? = None) -> Any | list",
-        "effects": [],
-        "example": "sample = head(rows, 5)",
-        "alias_for": "first",
-    },
     "open": {
         "name": "open",
         "signature": "open(path: str, mode: str = 'r') -> file",
@@ -591,13 +584,6 @@ HELP_TABLE: dict[str, dict[str, Any]] = {
         "effects": ["read_dir", "read_file"],
         "example": 'matches = search(path=".", query="needle")',
     },
-    "tail": {
-        "name": "tail",
-        "signature": "tail(values: list, count: int? = None) -> Any | list",
-        "effects": [],
-        "example": "tail_sample = tail(rows, 5)",
-        "alias_for": "last",
-    },
     "rm": {
         "name": "rm",
         "signature": "rm(path: str | list[str], force: bool = False, recursive: bool = True) -> None",
@@ -612,7 +598,6 @@ Stone_CALL_ARG_ORDER: dict[str, tuple[str, ...]] = {
     "edit_file": ("path", "old", "new", "all"),
     "find": ("root", "name_glob"),
     "first": ("values", "count"),
-    "head": ("values", "count"),
     "json_dumps": ("value",),
     "json_loads": ("text",),
     "last": ("values", "count"),
@@ -740,7 +725,6 @@ Stone_CALL_ARG_ORDER: dict[str, tuple[str, ...]] = {
     "sysinfo": ("section",),
     "search": ("root", "needle"),
     "stat": ("path", "follow_symlinks"),
-    "tail": ("values", "count"),
     "write_file": ("path", "text", "append"),
     "write_json": ("path", "value"),
     "write_jsonl": ("path", "rows"),
@@ -1586,7 +1570,7 @@ def apply_large_result_policy(
         "policy": "preview",
         "message": (
             "Large structured result was replaced with a peek. Bind large values and "
-            "emit len/head/tail summaries, or call stone_eval with allow_large_output=true "
+            "emit len/first/last summaries, or call stone_eval with allow_large_output=true "
             "when the full value is required."
             if force_allowed
             else "Large control-plane feedback was replaced with a bounded peek. Use its "
@@ -1619,7 +1603,7 @@ def large_result_preview(value: Any) -> dict[str, Any] | None:
             preview["tail"] = tail
         preview["hint"] = (
             "The full value is still live if you bound it in the Stone session. "
-            "Use head(rows, n), tail(rows, n), len(rows), write_json(...), or "
+            "Use first(rows, n), last(rows, n), len(rows), write_json(...), or "
             "allow_large_output=true to force the full emitted value."
         )
         return preview
@@ -2433,7 +2417,7 @@ TOOLS = [
             "so bind intermediate data once and reuse names later. Source may be a "
             "multi-line script like python -c or bash -c, not only a single expression. "
             "Large emitted values are replaced with a head/tail peek by default; bind "
-            "large values and emit len/head/tail summaries, or set allow_large_output=true "
+            "large values and emit len/first/last summaries, or set allow_large_output=true "
             "only when the full value is required. Open file handles do not persist. "
             "A recoverable failure may include error.correction; pass it with the exact "
             "failed source to stone_call(name='correction_apply', ...) for a validated, "

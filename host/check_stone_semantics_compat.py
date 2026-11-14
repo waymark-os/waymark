@@ -136,7 +136,7 @@ try:
     print(f())
 except Exception as e:
     print("error")
-""", note="g must not see f's local y"),
+""", target="error", note="g must not see f's local y; rejected before the run, where Python raises NameError when g runs"),
     p("l1_assign_is_local", "L1", """
 x = 1
 def f():

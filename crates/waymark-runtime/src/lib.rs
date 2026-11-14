@@ -45,6 +45,7 @@ mod stone_raises;
 mod stone_scope;
 mod stone_snapshots;
 mod stone_test_results;
+mod stone_typecheck;
 mod stone_vm;
 #[cfg(test)]
 mod stone_vm_tests;
@@ -869,9 +870,13 @@ emit(len(matches))"#,
         let first = guest.command_response(r#"handle = open("input.txt")"#);
         assert_eq!(first["ok"], json!(true));
 
+        // The handle was not kept, so the name is unknown before anything runs.
         let second = guest.command_response(r#"emit(handle)"#);
         assert_eq!(second["ok"], json!(false));
-        assert_eq!(second["error"]["code"], json!("stone_script_error"));
+        assert_eq!(second["error"]["code"], json!("stone_admission_error"));
+        assert!(second["error"]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("unknown name `handle`")));
 
         cleanup_dir(&start_dir);
         Ok(())

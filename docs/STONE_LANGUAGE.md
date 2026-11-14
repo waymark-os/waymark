@@ -37,8 +37,9 @@ variables. For a compound statement only its own line counts: an `if`'s
 condition, a `for`'s iterable.
 
 Errors found before the program runs (syntax errors, unsupported Python
-forms such as `global` or `del`, scope errors, unknown functions or error
-types, missing modules or module names) carry a one-frame `trace` naming the
+forms such as `global` or `del`, scope errors, unknown names, functions, or
+error types, missing modules or module names, and the type check in
+"Type Check Before The Run") carry a one-frame `trace` naming the
 statement, in the program or in the module where it is. A syntax error at
 the end of the file, such as an unclosed bracket, names the last line with
 code.
@@ -138,7 +139,7 @@ emit(len(errors))
 This is not a JSON result cache. Values are kept in the runtime session when they
 are safe to carry across calls. Open file handles are task-owned and do not
 persist across eval calls. For large values, keep the binding live and emit
-small summaries with `len`, `head`/`first`, or `tail`/`last` unless the caller
+small summaries with `len`, `first`, or `last` unless the caller
 explicitly asks for full output.
 
 ## Expression Semantics
@@ -448,8 +449,15 @@ emit(counter())  # 2
   name defined twice at the top level, and a `def` or `class` inside a
   top-level `if`, loop, `with`, or `try`. A function's own nested `def` is a
   local and may reuse any name, as in Python.
+- `head` and `tail` are not builtins, so a program may define its own (for
+  example `def tail(text, n)` for the end of a long output). The list
+  builtins are `first(values, n)` and `last(values, n)`.
 - `true`, `false`, and `null` are reserved: they always read as `True`,
   `False`, and `None`, and cannot name a variable, parameter, or function.
+- A read of a name that nothing visible defines is rejected before the
+  program runs (see "Type Check Before The Run"). A name assigned anywhere
+  in its scope, even in one branch only, passes this check; reading it
+  before the assignment is still an error when the line runs.
 - Inside a `predicate()`, calls always mean the builtins, whatever the
   program binds.
 
@@ -617,7 +625,10 @@ emit(str(plan.steps[0]))  # Step(title='read the failing test', done=True)
   (`def f(plan: Plan)`), or the first parameter of a function passed to
   `workflow_stage(evidence=..., action=..., repair=...)` (a `StageContext`)
   or `transition_hooks(pre=..., post=...)` (a `TransitionEvent`). A name that
-  may also hold a dict is left to the runtime check.
+  may also hold a dict is left to the runtime check. An unknown field
+  (`plan.stpes`) on such a name, a constructor call with a missing or
+  unknown field, and a field value of a visibly wrong type are rejected
+  before the program runs too (see "Type Check Before The Run").
 - A record is shared like a list or dict: `same = plan` refers to the same
   record, and a change through either name is seen by both.
 - Lists and dicts held by a record are checked when assigned, not when later
@@ -960,6 +971,69 @@ exposes its `detail` field. Bare `raise` is valid only inside an active
 error keeps its type and fields. `raise ... from ...` remains unsupported.
 Prefer `fail(...)` when the harness already knows the stable policy/evidence
 failure code.
+
+### Type Check Before The Run
+
+Before any statement runs, one pass over the program rejects four kinds of
+mistake in how its steps are wired together. Each is a line that is certain
+to fail when it runs; the check reports it first, so no command or model
+call is spent reaching it. The error is a `stone_admission_error` that names
+the line.
+
+```python
+class Evidence(Record):
+    snippets: list[str]
+
+def gather(issue: str) -> Evidence:
+    return model.ask("Find the evidence.", output=Evidence, inputs={"issue": issue})
+
+def compose(pack: Evidence, limit: int = 3) -> str:
+    return "\n".join(pack.passages[:limit])   # 2: Evidence has no field `passages`
+
+answer = compose(gather(issue))                  # 1: nothing defines `issue`
+compose()                                      # 3: missing required argument `pack`
+compose("some text")                           # 4: `pack` expected Evidence, got a str
+```
+
+1. **Unknown name.** A read of a name that no assignment, parameter, `def`,
+   or import binds in an enclosing scope, that no earlier call in the
+   session left behind, and that is not a builtin. When the name is another
+   function's variable, the error says so: return it from that function and
+   pass it in.
+2. **Unknown field.** `x.field`, read or assigned, where `x` is known to
+   hold a record of a class the program defines and the class has no such
+   field. For a union of records the field must be in no member. The fields
+   of host results (`RunResult`, ...) are checked when the line runs.
+3. **Call shape.** A call to one of the program's own functions or record
+   classes (including a function imported from a module) with too many
+   positional arguments, an unknown keyword or field, the same argument
+   twice, or a required one missing.
+4. **Argument type.** An argument whose type is visible, passed to a
+   parameter or record field annotated with a type that does not accept it.
+
+The check matches names and declared types and infers nothing else. A
+value's type is visible only when it is:
+
+- a literal (`"text"`, `3`, `None`, `[...]`, `{...}`);
+- a record constructor call, `R(...)`;
+- `model.ask(..., output=R)` with `R` a record or a union of records;
+- a host builtin that returns one record (`run`, `run_tests`, `stat`, ...);
+- a call to one of the program's functions with a return annotation;
+- a field whose type the record class declares (`pack.snippets`);
+- a parameter annotated with a record, or a variable whose every assignment
+  in its scope is one of the record sources above, all of the same type.
+
+Everything else is unknown and is never an error here: an unannotated
+parameter, a loop variable, a value read from a dict or a list, a variable
+assigned two kinds of value, a function stored in a variable and called
+later. Those are checked when the line runs, as before. So annotations buy
+earlier errors: a step written as `def verify(fix: Fix) -> Verdict` is
+checked against every caller before the run, and the same step without
+annotations is checked only when it is called.
+
+The check says nothing about whether a value's content is right (the fix
+works, the answer is true). That is checked against the world while the
+program runs: `expect=`, `run_tests`, and a stage's `ensure`.
 
 ### Call Contracts
 

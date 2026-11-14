@@ -65,7 +65,8 @@ pub(crate) fn validate_program(
 
     validate_statements(&program.statements, &names)
         .map_err(|err| locate_in(err, &program.origin))?;
-    crate::stone_record_access::check_program(program)
+    crate::stone_record_access::check_program(program)?;
+    crate::stone_typecheck::check_program(program, session_bound_names)
 }
 
 fn validate_statements(statements: &Block, names: &AdmissionNames) -> Result<(), ShellError> {
@@ -175,6 +176,21 @@ fn validate_statement(statement: &Stmt, names: &AdmissionNames) -> Result<(), Sh
 /// Names a program or module may not define at its top level: they would
 /// change what a builtin call means, for the rest of the run and inside code
 /// that never mentions the new definition (a `predicate()`, the loop engine).
+/// Names a writer expects from the shell but that Stone leaves free for
+/// the program's own functions. Calling one without defining it gets a
+/// pointer to the builtin, not a spelling guess.
+fn unbound_common_name(name: &str) -> Option<&'static str> {
+    match name {
+        "head" => Some(
+            "For the first items of a list use `first(values, n)` or `values[:n]`; for the start of a text use `text[:n]`. Or define your own `def head(...)`.",
+        ),
+        "tail" => Some(
+            "For the last items of a list use `last(values, n)` or `values[-n:]`; for the end of a text use `text[-n:]`. Or define your own `def tail(...)`.",
+        ),
+        _ => None,
+    }
+}
+
 fn is_reserved_builtin_name(name: &str) -> bool {
     stone_builtin_names().contains(&name)
         || matches!(
@@ -526,6 +542,12 @@ fn validate_expr(expr: &Expr, names: &AdmissionNames) -> Result<(), ShellError> 
         }
         Expr::Call(call) => {
             if !names.callable.contains(&call.name) {
+                if let Some(instead) = unbound_common_name(&call.name) {
+                    return Err(admission_error(format!(
+                        "`{}` is not a builtin, and this program does not define it. {instead}",
+                        call.name
+                    )));
+                }
                 return Err(admission_error(format!(
                     "unknown Stone function `{}`; use help() for available Stone functions",
                     call.name
@@ -924,7 +946,7 @@ mod tests {
     #[test]
     fn admits_only_narrow_async_resource_effects() {
         let valid = lower_source(
-            r#"async def main():
+            r#"async def main(child):
     async with attempt_scope() as scope:
         outcome = await child.wait(timeout_ms=1000)
         command = await run(["true"], timeout_ms=1000)
@@ -995,5 +1017,29 @@ emit(invoke(double))"#,
         )
         .expect("lower");
         validate_program(&program, &[]).expect("nested def");
+    }
+
+    #[test]
+    fn head_and_tail_are_free_for_a_program_to_define() {
+        // Model-written programs define `tail(text, n)` for the end of a
+        // long output; the list builtins are `first` and `last`.
+        let program = lower_source(
+            "def tail(text: str, n: int = 2500) -> str:\n    return text[-n:]\ndef head(text, n):\n    return text[:n]\nemit(tail(head(\"abcdef\", 4), 2))\n",
+        )
+        .expect("lower");
+        validate_program(&program, &[]).expect("own head and tail");
+
+        // Called without a definition, the error points at the builtin
+        // rather than guessing a spelling such as `fail`.
+        for (source, expected) in [
+            ("emit(tail([1, 2, 3], 2))\n", "use `last(values, n)`"),
+            ("emit(head([1, 2, 3], 2))\n", "use `first(values, n)`"),
+        ] {
+            let program = lower_source(source).expect("lower");
+            let error = validate_program(&program, &[]).expect_err(source);
+            let debug = format!("{error:?}");
+            assert!(debug.contains("is not a builtin"), "{source}: {debug}");
+            assert!(debug.contains(expected), "{source}: {debug}");
+        }
     }
 }

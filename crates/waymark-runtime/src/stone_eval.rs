@@ -4046,8 +4046,8 @@ impl Evaluator<'_> {
             "cat" => self.eval_cat_call(call),
             "ls" => self.eval_list_dir_call(call),
             "list_dir" => self.eval_list_dir_call(call),
-            "first" | "head" => self.eval_first_call(call),
-            "last" | "tail" => self.eval_last_call(call),
+            "first" => self.eval_first_call(call),
+            "last" => self.eval_last_call(call),
             "read_text" | "read_file" => self.eval_read_text_call(call),
             "stat" => self.eval_stat_call(call),
             "mkdir" => self.eval_mkdir_call(call),
@@ -15519,7 +15519,7 @@ fn builtin_keyword_slots(builtin: &str) -> Option<&'static [&'static [&'static s
         "split" => &[&["text"], &["separator", "sep"], &["maxsplit"]],
         "join" => &[&["items", "iterable"], &["separator", "sep"]],
         "get" => &[&["record"], &["key"], &["default"]],
-        "first" | "last" | "head" | "tail" => &[&["values"], &["count"]],
+        "first" | "last" => &[&["values"], &["count"]],
         "range" => &[&["start"], &["stop"], &["step"]],
         "ls" => &[&["path"]],
         "parse_int" | "parse_float" => &[&["value"], &["default"]],
@@ -15639,7 +15639,7 @@ fn repeat_sequence(left: &RuntimeValue, right: &RuntimeValue) -> Result<Option<R
 fn returns_program_data(builtin: &str) -> bool {
     matches!(
         builtin,
-        "get" | "keys" | "values" | "items" | "first" | "last" | "head" | "tail" | "slice"
+        "get" | "keys" | "values" | "items" | "first" | "last" | "slice"
             | "unique" | "sort" | "sorted" | "filter" | "map" | "where" | "min" | "max" | "set"
             | "list" | "tuple" | "dict" | "enumerate" | "zip" | "sum" | "len" | "json_loads" | "from_json"
             | "read_json" | "read_jsonl" | "read_csv" | "task_input" | "task_spec"
@@ -15795,7 +15795,6 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "float",
     "format",
     "first",
-    "head",
     "from_json",
     "help",
     "int",
@@ -15873,7 +15872,6 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "sysinfo",
     "starts_with",
     "startswith",
-    "tail",
     "tuple",
     "last_result",
     "start_daemon",
@@ -22870,14 +22868,25 @@ emit(names)
     }
 
     #[test]
-    fn head_and_tail_alias_first_and_last() -> Result<(), ShellError> {
+    fn head_and_tail_are_free_names_for_a_program() -> Result<(), ShellError> {
+        // `first` and `last` are the list builtins. `head` and `tail` are not
+        // builtins, so a program can define its own, as model-written
+        // programs do for the end of a long text.
         let (engine_state, mut stack, root) = test_engine("head-tail")?;
         let program = lower_source(
-            r#"emit({
-    "head": head([1, 2, 3, 4], 2),
-    "tail": tail([1, 2, 3, 4], 2),
-    "single_head": head([1, 2, 3]),
-    "single_tail": tail([1, 2, 3]),
+            r#"def head(text, n):
+    return text[:n]
+
+def tail(text, n):
+    return text[len(text) - n:]
+
+emit({
+    "first": first([1, 2, 3, 4], 2),
+    "last": last([1, 2, 3, 4], 2),
+    "single_first": first([1, 2, 3]),
+    "single_last": last([1, 2, 3]),
+    "head": head("abcdef", 2),
+    "tail": tail("abcdef", 2),
 })"#,
         )?;
         let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
@@ -22885,10 +22894,12 @@ emit(names)
         assert_eq!(
             json::pipeline_to_json_value(output, nu_protocol::Span::unknown())?,
             json_value!({
-                "head": [1, 2],
-                "tail": [3, 4],
-                "single_head": 1,
-                "single_tail": 3,
+                "first": [1, 2],
+                "last": [3, 4],
+                "single_first": 1,
+                "single_last": 3,
+                "head": "ab",
+                "tail": "ef",
             })
         );
 

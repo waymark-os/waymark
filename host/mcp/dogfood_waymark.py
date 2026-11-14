@@ -24,7 +24,7 @@ PROMPT_PREFIX = (
     "Use the Stone MCP tools as the primary shell surface. Start with state() "
     "and help() when useful. In warm Stone sessions, top-level value and "
     "function bindings persist across stone_eval calls; bind reusable data once "
-    "and inspect it with len/head/tail summaries. stone_eval source may be a "
+    "and inspect it with len/first/last summaries. stone_eval source may be a "
     "multi-line script like python -c or bash -c. Large emitted values are "
     "returned as peeks unless allow_large_output=true is set. Use escape_linux "
     "only when Stone lacks the needed capability, and give a specific reason."

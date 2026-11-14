@@ -123,7 +123,6 @@ emit({
     "empty_path": problem(lambda: ReadInput(path="")),
     "long_timeout": problem(lambda: RunInput(argv=["true"], timeout_ms=120001)),
     "run_complete_timeout": problem(lambda: RunCompleteInput(argv=["true"], timeout_ms=1800000)),
-    "start_timeout": problem(lambda: RunStartInput(argv=["true"], timeout_ms=5)),
     "empty_argv": problem(lambda: RunInput(argv=[])),
     "audit_status": problem(lambda: RequirementCheck(id="a", requirement="r", status="maybe", evidence=[], reason="x")),
 })
@@ -137,9 +136,16 @@ emit({
         self.assertIn("expected at most 1 item, got 2", value["two_actions"])
         self.assertIn("expected at least 1 character, got 0", value["empty_path"])
         self.assertIn("expected at most 120000, got 120001", value["long_timeout"])
-        self.assertIn("unexpected field `timeout_ms`", value["start_timeout"])
         self.assertIn("expected at least 1 item, got 0", value["empty_argv"])
         self.assertIn("status", value["audit_status"])
+        # A field the record class does not have is visible in the source, so
+        # it is rejected before the program runs.
+        unknown_field = run_stone(
+            library(V15) + 'RunStartInput(argv=["true"], timeout_ms=5)\n'
+        )
+        self.assertFalse(unknown_field["ok"])
+        self.assertEqual(unknown_field["error"]["code"], "stone_admission_error")
+        self.assertIn("unexpected field `timeout_ms`", unknown_field["error"]["detail"])
 
 
 if __name__ == "__main__":

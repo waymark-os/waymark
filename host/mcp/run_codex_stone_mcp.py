@@ -23,7 +23,7 @@ DEFAULT_PROMPT = (
     "The warm Stone session keeps top-level value and function bindings across stone_eval calls; "
     "bind intermediate data once and reuse names later instead of rereading files. "
     "A stone_eval source can be a multi-line script like python -c or bash -c. "
-    "For large values, emit compact len/head/tail summaries; stone_eval returns a peek "
+    "For large values, emit compact len/first/last summaries; stone_eval returns a peek "
     "by default and allow_large_output=true forces the full emitted value. "
     "Open file handles do not persist across calls."
 )

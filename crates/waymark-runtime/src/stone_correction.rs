@@ -700,6 +700,16 @@ fn source_function_names(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names in `candidates` closest to `received`, nearest first: at most
+/// two, and none when nothing is close.
+pub(crate) fn nearest_names(received: &str, candidates: &[String]) -> Vec<String> {
+    rank_candidates(received, candidates)
+        .into_iter()
+        .take(2)
+        .map(|candidate| candidate.replacement)
+        .collect()
+}
+
 fn rank_candidates(received: &str, expected: &[String]) -> Vec<RankedCandidate> {
     if !is_identifier(received) || received.len() > 128 {
         return Vec::new();

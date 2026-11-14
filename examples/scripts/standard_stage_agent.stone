@@ -904,7 +904,7 @@ def stage_agent_dispatch(action):
 def stage_agent_remember(step, action, outcome, evidence):
     history = stage_agent_history(step)
     history.append(stage_agent_history_item(step, action, outcome))
-    history = tail(history, 8)
+    history = last(history, 8)
     context_write(
         stage_agent_history_key(step),
         "outcome",

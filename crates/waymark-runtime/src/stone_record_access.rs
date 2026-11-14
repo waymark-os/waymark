@@ -40,7 +40,7 @@ pub(crate) const HOST_RECORD_TYPES: &[&str] = &[
     "FindingSpec", "Probe", "StageOutput", "Snapshot", "TreeDiff", "Message",
 ];
 
-fn host_record_result(builtin: &str) -> Option<&'static str> {
+pub(crate) fn host_record_result(builtin: &str) -> Option<&'static str> {
     Some(match builtin {
         "run" | "must_run" | "run_wait" | "run_complete" | "run_terminate" | "last_result" => "RunResult",
         "run_tests" => "TestRun",
@@ -473,7 +473,7 @@ fn for_each_statement_expr<'a>(statement: &'a Stmt, visit: &mut dyn FnMut(&'a Ex
 /// Call `visit` on each direct subexpression, with the names that are bound
 /// inside it (comprehension targets, lambda parameters) and so shadow the
 /// enclosing scope's.
-fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr, &[String])) {
+pub(crate) fn for_each_child<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr, &[String])) {
     const NONE: &[String] = &[];
     match expr {
         Expr::None | Expr::Bool(_) | Expr::Int(_) | Expr::Float(_) | Expr::String(_) | Expr::Name(_) => {}
