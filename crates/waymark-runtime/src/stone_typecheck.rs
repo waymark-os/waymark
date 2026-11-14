@@ -270,6 +270,7 @@ impl<'a> Facts<'a> {
             .retain(|_, members| members.iter().all(|member| records.contains_key(member)));
 
         collect_locals(&program.statements, &mut facts.locals_of);
+        nested_record_names(&program.statements, &mut facts.globals);
         facts
     }
 
@@ -364,6 +365,38 @@ fn collect_locals<'a>(statements: &'a [Stmt], locals_of: &mut HashMap<&'a str, &
                 collect_locals(body, locals_of);
                 for handler in handlers {
                     collect_locals(&handler.body, locals_of);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `class X(Record):` statement inside a function registers `X` for the
+/// whole program when it runs, so the name is readable wherever it appears.
+/// Only the name is recorded: the fields of such a class are not checked.
+fn nested_record_names<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::RecordDef(record) => {
+                names.insert(&record.name);
+            }
+            Stmt::FunctionDef(function) => nested_record_names(&function.body, names),
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                nested_record_names(body, names)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                nested_record_names(then_branch, names);
+                nested_record_names(else_branch, names);
+            }
+            Stmt::Try { body, handlers } => {
+                nested_record_names(body, names);
+                for handler in handlers {
+                    nested_record_names(&handler.body, names);
                 }
             }
             _ => {}
@@ -1221,6 +1254,9 @@ mod tests {
             "if len([1]) > 0:\n    x = 1\nprint(x)",
             // Builtins, types, error types, the model, JSON spellings.
             "class Plan(Record):\n    steps: list[str]\ndef f(v):\n    if isinstance(v, (str, int, RunResult, Plan, ValueError)):\n        return model.ask(\"q\", output=list[Plan])\n    return [true, false, null, Optional[Plan], Literal[\"a\"]]",
+            // A record class defined inside a function, used there and in
+            // another function: the class statement registers it when it runs.
+            "def plan():\n    class Step(Record):\n        text: str\n    return model.ask(\"q\", output=Step)\ndef other(s):\n    return isinstance(s, Step)",
             // An unknown call keeps its own message.
             "x = 1\nx += 1\nemit(x)",
         ]);
