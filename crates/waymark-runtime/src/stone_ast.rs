@@ -155,12 +155,17 @@ impl<'a> IntoIterator for &'a mut Block {
 #[derive(Debug)]
 pub struct SourceFile {
     pub name: String,
+    /// The text the parser read; offsets index it.
     pub text: Box<str>,
+    /// Set when `text` is the expansion of `workflow` blocks: what the
+    /// author wrote, and for each line of `text` the 1-based line of the
+    /// author's text it came from.
+    pub written: Option<(Box<str>, Box<[u32]>)>,
 }
 
 impl SourceFile {
     /// The 1-based line number and the trimmed text of the line holding
-    /// byte `offset`.
+    /// byte `offset`, as the author wrote it.
     pub fn line_at(&self, offset: u32) -> (usize, &str) {
         let offset = (offset as usize).min(self.text.len());
         let start = self.text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -168,6 +173,15 @@ impl SourceFile {
             .find('\n')
             .map_or(self.text.len(), |i| offset + i);
         let line = self.text[..offset].matches('\n').count() + 1;
+        if let Some((written, lines)) = &self.written {
+            if let Some(&written_line) = lines.get(line - 1) {
+                let code = written
+                    .lines()
+                    .nth(written_line as usize - 1)
+                    .unwrap_or_default();
+                return (written_line as usize, code.trim());
+            }
+        }
         (line, self.text[start..end].trim())
     }
 }
@@ -502,6 +516,12 @@ pub struct StageDecorator {
     pub max_attempts: Option<Expr>,
     pub max_actions: Option<Expr>,
     pub checkpoint: Option<Expr>,
+    /// The earlier stage to go back to when this stage's gate stays unmet.
+    pub on_fail: Option<Expr>,
+    /// How many times this stage may send the workflow back.
+    pub max_returns: Option<Expr>,
+    /// A one-argument function; `False` skips the stage.
+    pub when: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -794,10 +814,11 @@ fn set_function_origins(statements: &mut [Stmt], origin: &Origin) {
 }
 
 fn lower_source_as(source: &str, resolve: bool, file: &str) -> Result<Program, ShellError> {
-    let expanded = expand_workflow_block_syntax(source)?;
+    let (expanded, written_lines) = expand_workflow_block_syntax(source)?;
     let source_file = std::sync::Arc::new(SourceFile {
         name: file.to_string(),
         text: expanded.as_ref().into(),
+        written: written_lines.map(|lines| (source.into(), lines.into())),
     });
     let parsed = ruff_python_parser::parse_module(&expanded).map_err(|err| {
         let offset = u32::from(err.location.start());
@@ -823,16 +844,37 @@ fn lower_source_as(source: &str, resolve: bool, file: &str) -> Result<Program, S
     lower_module(parsed.into_syntax(), resolve, origin.clone()).map_err(|err| locate_in(err, &origin))
 }
 
-fn expand_workflow_block_syntax(source: &str) -> Result<Cow<'_, str>, ShellError> {
+/// Lines of the expansion, each with the 1-based line it was written on.
+struct Expansion {
+    lines: Vec<String>,
+    written: Vec<u32>,
+}
+
+impl Expansion {
+    fn push(&mut self, line: String, written_index: usize) {
+        self.lines.push(line);
+        self.written.push(written_index as u32 + 1);
+    }
+}
+
+/// Rewrite `workflow` blocks and `run name` into ordinary Stone. Returns
+/// the text to parse and, when anything was rewritten, the written line of
+/// each of its lines.
+fn expand_workflow_block_syntax(
+    source: &str,
+) -> Result<(Cow<'_, str>, Option<Vec<u32>>), ShellError> {
     if !source
         .lines()
         .any(|line| line.starts_with("workflow ") || line.starts_with("run "))
     {
-        return Ok(Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
 
     let lines = source.lines().collect::<Vec<_>>();
-    let mut output = Vec::with_capacity(lines.len());
+    let mut output = Expansion {
+        lines: Vec::with_capacity(lines.len()),
+        written: Vec::with_capacity(lines.len()),
+    };
     let mut workflows = Vec::new();
     let mut index = 0;
     while index < lines.len() {
@@ -845,6 +887,7 @@ fn expand_workflow_block_syntax(source: &str) -> Result<Cow<'_, str>, ShellError
             }
             workflows.push(name.clone());
             let workflow_index = workflows.len() - 1;
+            let workflow_line = index;
             index += 1;
             let mut stages = Vec::new();
             let mut stage_bindings = Vec::new();
@@ -932,38 +975,46 @@ fn expand_workflow_block_syntax(source: &str) -> Result<Cow<'_, str>, ShellError
                         "@stage(evidence={evidence}, name={stage_name:?}, {generated}, {arguments})"
                     )
                 };
-                output.push(decorator);
-                output.push(format!("def {stage_binding}(__stone_step):"));
+                output.push(decorator, header_start);
+                output.push(format!("def {stage_binding}(__stone_step):"), header_start);
                 if has_agent_loop {
-                    output.push("    return agent_loop(__stone_step)".to_string());
+                    output.push(
+                        "    return agent_loop(__stone_step)".to_string(),
+                        header_start,
+                    );
                 } else {
                     let mut emitted_action = false;
-                    for action in actions {
+                    for (action, offset) in actions {
                         if action.trim().is_empty() {
-                            output.push(String::new());
+                            output.push(String::new(), body_start + offset);
                         } else {
-                            output.push(action);
+                            output.push(action, body_start + offset);
                             emitted_action = true;
                         }
                     }
                     if !emitted_action {
-                        output.push("    pass".to_string());
+                        output.push("    pass".to_string(), header_start);
                     }
-                    output
-                        .push("    return {\"ok\": True, \"kind\": \"stage_action\"}".to_string());
+                    output.push(
+                        "    return {\"ok\": True, \"kind\": \"stage_action\"}".to_string(),
+                        header_start,
+                    );
                 }
-                output.push(String::new());
+                output.push(String::new(), header_start);
             }
             if stages.is_empty() {
                 return Err(workflow_syntax_error(format!(
                     "workflow `{name}` requires at least one stage"
                 )));
             }
-            output.push(format!(
-                "{name} = workflow(\"{name}\", {})",
-                stage_bindings.join(", ")
-            ));
-            output.push(String::new());
+            output.push(
+                format!(
+                    "{name} = workflow(\"{name}\", {})",
+                    stage_bindings.join(", ")
+                ),
+                workflow_line,
+            );
+            output.push(String::new(), workflow_line);
             continue;
         }
 
@@ -973,18 +1024,18 @@ fn expand_workflow_block_syntax(source: &str) -> Result<Cow<'_, str>, ShellError
                     "`run {name}` does not name a preceding workflow block"
                 )));
             }
-            output.push(format!("emit(workflow_main({name}))"));
+            output.push(format!("emit(workflow_main({name}))"), index);
         } else {
-            output.push(line.to_string());
+            output.push(line.to_string(), index);
         }
         index += 1;
     }
 
-    let mut expanded = output.join("\n");
+    let mut expanded = output.lines.join("\n");
     if source.ends_with('\n') {
         expanded.push('\n');
     }
-    Ok(Cow::Owned(expanded))
+    Ok((Cow::Owned(expanded), Some(output.written)))
 }
 
 fn workflow_block_name(line: &str) -> Result<Option<String>, ShellError> {
@@ -1047,7 +1098,7 @@ fn parse_stage_body(
     workflow: &str,
     stage: &str,
     lines: &[&str],
-) -> Result<(Vec<String>, Vec<String>, bool), ShellError> {
+) -> Result<(Vec<(String, usize)>, Vec<String>, bool), ShellError> {
     let mut actions = Vec::new();
     let mut contracts = Vec::new();
     let mut agent_loop = false;
@@ -1056,7 +1107,7 @@ fn parse_stage_body(
     while index < lines.len() {
         let line = lines[index];
         if line.trim().is_empty() {
-            actions.push(String::new());
+            actions.push((String::new(), index));
             index += 1;
             continue;
         }
@@ -1121,7 +1172,7 @@ fn parse_stage_body(
         if !trimmed.starts_with('#') {
             other_action = true;
         }
-        actions.push(line[4..].to_string());
+        actions.push((line[4..].to_string(), index));
         index += 1;
     }
     if agent_loop && other_action {
@@ -1342,7 +1393,7 @@ fn lower_function_stage_decorator(
         if !call.arguments.args.is_empty() {
             return Err(unsupported_message(
                 "stage declaration",
-                "@stage(...) accepts only evidence=, name=, goal=, inputs=, agent_loop=, repair=, max_attempts=, max_actions=, and checkpoint= keyword arguments",
+                "@stage(...) accepts only evidence=, name=, goal=, inputs=, agent_loop=, repair=, max_attempts=, max_actions=, checkpoint=, on_fail=, max_returns=, and when= keyword arguments",
             ));
         }
         let mut evidence = None;
@@ -1354,6 +1405,9 @@ fn lower_function_stage_decorator(
         let mut max_attempts = None;
         let mut max_actions = None;
         let mut checkpoint = None;
+        let mut on_fail = None;
+        let mut max_returns = None;
+        let mut when = None;
         for keyword in call.arguments.keywords {
             let Some(name) = keyword.arg else {
                 return Err(unsupported_message(
@@ -1371,11 +1425,14 @@ fn lower_function_stage_decorator(
                 "max_attempts" => &mut max_attempts,
                 "max_actions" => &mut max_actions,
                 "checkpoint" => &mut checkpoint,
+                "on_fail" => &mut on_fail,
+                "max_returns" => &mut max_returns,
+                "when" => &mut when,
                 other => {
                     return Err(unsupported_message(
                         "stage declaration",
                         format!(
-                            "unsupported @stage field `{other}`; expected evidence, name, goal, inputs, agent_loop, repair, max_attempts, max_actions, or checkpoint"
+                            "unsupported @stage field `{other}`; expected evidence, name, goal, inputs, agent_loop, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, or when"
                         ),
                     ));
                 }
@@ -1404,6 +1461,9 @@ fn lower_function_stage_decorator(
             max_attempts,
             max_actions,
             checkpoint,
+            on_fail,
+            max_returns,
+            when,
         }));
     };
     Ok(None)

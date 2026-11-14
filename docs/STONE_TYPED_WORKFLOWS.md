@@ -104,7 +104,11 @@ For each stage, `workflow_run`:
 4. checks evidence after every action;
 5. optionally invokes the repair handler, then checks evidence again;
 6. advances only after a satisfied evidence check;
-7. otherwise returns a compact failed workflow report.
+7. otherwise goes back to the stage named by `on_fail` while returns
+   remain, or returns a compact failed workflow report.
+
+Before step 1, a stage with `when=` calls its condition and is skipped when
+the condition is false. See "Going Back And Conditions".
 
 Evidence is deliberately bounded: a non-empty summary of at most 1,024
 characters and at most 16 non-empty string references of at most 256
@@ -113,6 +117,90 @@ characters each. A satisfied result requires at least one reference.
 The workflow runner does not hide callback errors, silently retry exceptions,
 or infer success from `ok=true`. Recursive `workflow_run` calls are rejected in
 this first slice.
+
+## Going Back And Conditions
+
+A workflow is an ordered list of stages. Two stage fields let it depart
+from running each stage once, in order. Both lower to the same stage value
+and the same runner; there is no separate graph type.
+
+```stone
+def needs_repro(step):
+    return step.stage_outputs["locate"].findings["has_test"].value == "no"
+
+workflow fix_issue:
+    stage locate(goal="find the code the issue is about", max_actions=8):
+        agent_loop()
+        ensure decision_recorded(resolved={
+            "target_file": {"kind": "path", "question": "Which file holds the bug?"},
+            "has_test": {"kind": "text", "question": "Does a test already show the bug? yes or no"},
+        })
+
+    stage repro(goal="write a test that fails because of the bug",
+                inputs=["locate"], when=needs_repro, max_actions=8):
+        agent_loop()
+        ensure file_nonempty("tests/test_repro.py")
+
+    stage fix(goal="change the code so the failing test passes",
+              inputs=["locate"], max_actions=12):
+        agent_loop()
+        ensure command_succeeded(["python", "-m", "pytest", "-q", "tests/test_repro.py"])
+
+    stage verify(goal="run the whole test suite",
+                 inputs=["fix"], on_fail="fix", max_returns=2, max_actions=2):
+        agent_loop()
+        ensure command_succeeded(["python", "-m", "pytest", "-q"])
+
+run fix_issue
+```
+
+**`on_fail="fix"`, `max_returns=2`.** When the stage's evidence is still
+unsatisfied after its own attempts and repair, the workflow goes back to
+the earlier stage `fix` and runs forward from there again.
+
+- The stage gone back to always takes at least one action, even if its
+  evidence already holds. A file gate left satisfied by the round that
+  failed would otherwise skip it.
+- Its context has `step.returned`: `failed_stage`, `returned_to`, `round`,
+  `max_returns`, the failed evidence `summary`, and the failed stage's last
+  `outcome`. For every other stage `step.returned` is `None`. The standard
+  `agent_loop` puts it in the model request.
+- It starts from the findings it recorded last time and may revise them.
+- A stage whose `inputs` name a stage that ran again also takes at least
+  one action. Any other stage in between keeps the usual rule and is
+  skipped when its evidence already holds.
+- The workspace is not rolled back.
+- `max_returns` is 1 by default and at most 8. The count belongs to the
+  stage that declares `on_fail` and is never reset in a run. When it is
+  used up the workflow ends failed at that stage, as it would without
+  `on_fail`.
+
+**`when=f`.** `f(step)` is called each time the stage is reached, before
+its first evidence check. It must return `True` or `False`. On `False` the
+stage is reported as `skipped`: no action, no evidence check, no
+checkpoint, no entry in `completed_stages`, and no exported findings. A
+later stage that names it in `inputs` finds no entry for it in
+`step.stage_outputs`.
+
+**Report.** `stages` holds one entry per stage, the latest. When some stage
+declares `on_fail`, the report has `returns`: one record per return with
+the fields of `step.returned`. A workflow that uses neither field reports
+what it did before.
+
+**Checked before the run.** These are rejected before any statement runs
+when the source states them (a `workflow` block, or `workflow("name", a,
+b)` over top-level `@stage` functions), and when the workflow value is
+built otherwise:
+
+- `on_fail` names itself, a later stage, or no stage;
+- `on_fail` names a stage that has `when=`;
+- `max_returns` without `on_fail`, or outside 1 to 8;
+- an input names a stage that is not earlier;
+- an input selects a field the producing stage does not declare, or with
+  another kind.
+
+A stage that takes input from a stage with `when=` is reported as a
+warning; the program still runs.
 
 ## Stage-Scoped Repair
 
@@ -906,6 +994,8 @@ This is a control-flow primitive, not a general workflow service:
 - Waymark retains authority over effects, resources, transactions, and traces.
 - Handlers may call normal Stone and Gateway effects.
 - Evidence references are compact claims, not archived logs or artifact bytes.
+- Stages run in order, with `on_fail` to go back and `when` to skip. Jumping
+  forward and parallel stages are not provided.
 - Durable restart, parallel stages, and declarative effect records are future
   extensions.
 

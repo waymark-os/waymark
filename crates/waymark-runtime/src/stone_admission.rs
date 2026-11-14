@@ -66,7 +66,8 @@ pub(crate) fn validate_program(
     validate_statements(&program.statements, &names)
         .map_err(|err| locate_in(err, &program.origin))?;
     crate::stone_record_access::check_program(program)?;
-    crate::stone_typecheck::check_program(program, session_bound_names)
+    crate::stone_typecheck::check_program(program, session_bound_names)?;
+    crate::stone_workflow_check::check_program(program)
 }
 
 fn validate_statements(statements: &Block, names: &AdmissionNames) -> Result<(), ShellError> {
@@ -135,8 +136,8 @@ fn validate_statement(statement: &Stmt, names: &AdmissionNames) -> Result<(), Sh
                 }
                 if let Some(stage) = &function.stage {
                     validate_expr(&stage.evidence, names)?;
-                    if let Some(repair) = &stage.repair {
-                        validate_expr(repair, names)?;
+                    for handler in [&stage.repair, &stage.when].into_iter().flatten() {
+                        validate_expr(handler, names)?;
                     }
                     if let Some(max_attempts) = &stage.max_attempts {
                         validate_expr(max_attempts, names)?;
@@ -655,8 +656,8 @@ fn collect_statement_bindings(statements: &[Stmt], names: &mut HashSet<String>) 
                 names.insert(function.name.clone());
                 if let Some(stage) = &function.stage {
                     collect_expr_bindings(&stage.evidence, names);
-                    if let Some(repair) = &stage.repair {
-                        collect_expr_bindings(repair, names);
+                    for handler in [&stage.repair, &stage.when].into_iter().flatten() {
+                        collect_expr_bindings(handler, names);
                     }
                     if let Some(max_attempts) = &stage.max_attempts {
                         collect_expr_bindings(max_attempts, names);

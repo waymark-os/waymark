@@ -189,6 +189,20 @@ pub(super) struct WorkflowStageInputValue {
 pub(super) struct WorkflowStageMetadataValue {
     goal: String,
     inputs: Vec<WorkflowStageInputValue>,
+    edges: WorkflowStageEdgesValue,
+}
+
+/// How a stage departs from running once, in order: where the workflow goes
+/// back to when its gate stays unmet, and the condition under which it runs.
+#[derive(Clone, Default)]
+pub(super) struct WorkflowStageEdgesValue {
+    /// The earlier stage to go back to when this stage fails.
+    pub(super) on_fail: Option<String>,
+    /// How many times this stage may send the workflow back.
+    pub(super) max_returns: u32,
+    /// Called with the stage context when the stage is reached; `False`
+    /// skips the stage.
+    pub(super) when: Option<WorkflowHandlerValue>,
 }
 
 #[derive(Clone)]
@@ -208,8 +222,13 @@ impl WorkflowStageValue {
     pub(super) fn new_metadata(
         goal: String,
         inputs: Vec<WorkflowStageInputValue>,
+        edges: WorkflowStageEdgesValue,
     ) -> Box<WorkflowStageMetadataValue> {
-        Box::new(WorkflowStageMetadataValue { goal, inputs })
+        Box::new(WorkflowStageMetadataValue { goal, inputs, edges })
+    }
+
+    pub(super) fn edges(&self) -> &WorkflowStageEdgesValue {
+        &self.metadata.edges
     }
 
     pub(super) fn goal(&self) -> &str {
@@ -226,6 +245,7 @@ impl WorkflowStageValue {
             && self
                 .repair
                 .iter()
+                .chain(self.metadata.edges.when.iter())
                 .all(WorkflowHandlerValue::is_session_persistable)
     }
 }

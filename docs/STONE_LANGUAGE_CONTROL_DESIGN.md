@@ -1453,6 +1453,213 @@ no model text was used.
 model's own check passing, not independent evidence. A program, a stage's
 `ensure`, or a reviewer can now tell the two apart from the result.
 
+### 5.11 Workflow Edges: Going Back And Conditions (Built 2026-11-14)
+
+Proposed and built on 2026-11-14, with the owner's choices recorded at the
+end. The user-facing description is in `STONE_TYPED_WORKFLOWS.md`, "Going
+Back And Conditions"; the wiring rules are in `stone_workflow_check.rs`
+and the runner is `run_workflow` in `stone_eval.rs`.
+
+**Why.** A Stone `workflow` is a straight line today: stages run in order,
+and each stage can retry or repair in place. When a stage's gate stays
+unmet, the workflow ends. Real task workflows need two more shapes:
+
+- go back to an earlier stage when a later one fails (verify fails, so fix
+  again);
+- skip a stage that does not apply (no reproduction needed).
+
+Both can already be written as ordinary code around `workflow_run` (a
+`while` with an `if` inside works today). But then the shape is in code.
+The before-run check cannot see it, and a stage's `inputs=` cannot name a
+stage in another workflow. In the writer trials of 2026-11-12 to 2026-11-14
+(123 workflow drafts from Opus, Haiku, and Qwen), no draft used a stage and
+none ran steps in parallel. 120 contain a loop, always as plain code. The
+loops were not classified one by one; the ones read were of the
+fix-then-test-again kind.
+
+Lean4Agent models a workflow as a graph with seven kinds of edge. This
+proposal adds two of them to the existing `workflow` type and leaves the
+rest out.
+
+| Lean4Agent edge | Stone |
+|---|---|
+| sequence | stage order (today) |
+| loop back | `on_fail=` (new) |
+| branch, switch | `when=` on a stage (new) |
+| loop over a list, while loop | ordinary code inside a stage (today) |
+| parallel fork and join | not proposed |
+
+There is still no separate graph type and no second runner. A workflow
+stays an ordered list of stages. The two fields lower to the same stage
+value and the same `workflow_run` loop.
+
+**Syntax.** Two new stage fields, accepted wherever stage fields are
+accepted (`stage name(...)` in a `workflow` block, `@stage(...)`, and
+`workflow_stage(...)`):
+
+```python
+def needs_repro(step):
+    return step.stage_outputs["locate"].findings["has_test"].value == "no"
+
+workflow fix_issue:
+    stage locate(goal="find the code the issue is about", max_actions=8):
+        agent_loop()
+        ensure decision_recorded(resolved={
+            "target_file": {"kind": "path", "question": "Which file holds the bug?"},
+            "has_test": {"kind": "text", "question": "Does a test already show the bug? yes or no"},
+        })
+
+    stage repro(goal="write a test that fails because of the bug",
+                inputs=["locate"], when=needs_repro, max_actions=8):
+        agent_loop()
+        ensure file_nonempty("tests/test_repro.py")
+
+    stage fix(goal="change the code so the failing test passes",
+              inputs=["locate"], max_actions=12):
+        agent_loop()
+        ensure command_succeeded(["python", "-m", "pytest", "-q", "tests/test_repro.py"])
+
+    stage verify(goal="run the whole test suite",
+                 inputs=["fix"], on_fail="fix", max_returns=2, max_actions=2):
+        agent_loop()
+        ensure command_succeeded(["python", "-m", "pytest", "-q"])
+
+run fix_issue
+```
+
+- `on_fail="fix"`: when this stage's gate is still unmet after its own
+  attempts and repair, go back to stage `fix` and run forward from there
+  again, in place of ending the workflow.
+- `max_returns=2`: how many times this stage may send the workflow back.
+  Default 1, at most 8. Only valid together with `on_fail`.
+- `when=needs_repro`: a one-argument function, called with the stage's
+  `step` when the stage is reached. It must return a bool. `False` skips
+  the stage.
+
+**Going back.** When stage S fails and has `on_fail="T"` with returns left:
+
+1. S is reported as `failed` for this round, and one return is used.
+2. The run continues at T. T always takes at least one action, even if its
+   gate already holds. Without this, a file gate left satisfied by the
+   earlier round would skip T and the loop would do nothing.
+3. T's `step` gains `step.returned`: the stage that failed
+   (`failed_stage`), where the workflow went back to (`returned_to`), the
+   `round` and `max_returns`, and the failed gate's bounded `summary`
+   together with that stage's last `outcome`. It is `None` for every other
+   stage. The standard `agent_loop` puts it in the model request. This is the part that matters most: the evidence of
+   the failure reaches the stage that has to act on it, and the author does
+   not have to wire it.
+4. T starts from the findings it recorded last time and may revise them.
+5. Stages between T and S run again in order. A stage whose `inputs` name
+   a stage that ran again in this round is treated like T: it takes at
+   least one action, because what it was given may have changed. Any other
+   stage follows today's rule and is skipped when its gate already holds.
+6. The workspace is not rolled back. T works on top of what the earlier
+   round left. Restoring an earlier checkpoint on the way back is a
+   different feature and is not proposed here.
+7. When S fails with no returns left, the workflow ends as it does today,
+   failed at S.
+
+Counters belong to the stage that declares `on_fail` and are never reset
+within a run. So the number of returns in one run is at most the sum of
+the declared `max_returns`, and the number of stage runs is bounded by a
+number that can be read off the source.
+
+**Conditions.** `when` is called each time the stage is reached, also
+after a return, before the stage's first gate check.
+
+1. `True`: the stage runs as today.
+2. `False`: the stage is reported as `skipped`. It takes no action, checks
+   no gate, makes no checkpoint, is not in `completed_stages`, and exports
+   no findings.
+3. Any other result is an error. There is no truthiness guess.
+4. A later stage that names a skipped stage in `inputs` finds no entry for
+   it in `step.stage_outputs`.
+5. Choosing between two stages is two stages with two conditions.
+
+The function sees the same `step` a stage action sees, so it can read only
+the stages its own `inputs` name.
+
+**Checks before the run.** All of them compare declared names. None reads a
+goal text or needs a model.
+
+Rejected:
+
+- `on_fail` names a stage that is not earlier in the same workflow (itself,
+  a later stage, or an unknown name). The error lists the earlier stages.
+- `on_fail` names a stage that has `when`. A skipped target could not act
+  on the failure.
+- `max_returns` without `on_fail`, or outside 1 to 8.
+- The three existing wiring errors: an input names a stage that is not
+  earlier; an input names a field the producing stage does not declare; a
+  field's kind differs from the producer's. Today these fire when the
+  workflow value is built, partway through the program. They move into the
+  before-run pass for `workflow` blocks and for `workflow(...)` calls whose
+  stages are names of `@stage` functions.
+
+Warned (the program still runs; same channel as the 5.9 warnings):
+
+- A stage takes input from a stage that has `when`, so the input may be
+  missing.
+
+A stage without a gate is already rejected: a `stage` block needs at least
+one `ensure`, and `@stage` needs `evidence=`.
+
+**Report.** `workflow_run` returns the same record. `stages` keeps one
+entry per stage, the latest, so readers of today's reports keep working;
+`skipped` is a new status. A new `returns` list has one bounded entry per
+return, with the fields of `step.returned`. It is present when some stage
+declares `on_fail`. A workflow that uses neither field produces the report
+it produced before.
+
+**Cost.** The stage loop becomes an index loop with one saved findings
+record per stage and one small counter per `on_fail`. `on_fail` is resolved
+to a stage index when the workflow is built. The new stage fields go in
+the stage's boxed metadata, so the runtime value does not grow (an earlier
+stage feature overflowed a test stack by growing it; see
+`STONE_TYPED_WORKFLOWS.md`). The graph is fixed before the run, which keeps
+it compilable later.
+
+**Not proposed.**
+
+- Parallel stages, or jumping forward.
+- Rules about the plan as a whole, such as "a fixing stage must be followed
+  by a stage that runs tests". Lean4Agent has these; they were ruled out on
+  2026-11-13 and stay out unless the owner asks.
+- Reading a stage's goal to guess what it needs. `inputs=` is what the
+  author declared, and that is what is checked.
+
+**Owner's choices (2026-11-14: "proposed is fine").**
+
+| Choice | Decided | Alternative not taken |
+|---|---|---|
+| Names | `on_fail=`, `max_returns=` | `retry_from=`, `max_retries=` |
+| Return counters | never reset in a run | reset when an outer return passes the stage |
+| What `when` accepts | a function of `step` | also a gate such as `file_nonempty(path)` |
+| Default `max_returns` | 1 | required whenever `on_fail` is given |
+
+**Found while building.**
+
+- In a program with a `workflow` block, every error line pointed into the
+  generated code the block lowers to (line 19 for a mistake written on line
+  12). Error frames now name the line as written, and a wiring error names
+  the `stage` header that states the mistake.
+- The wiring rules are stated once (`wiring_problem`) and used both before
+  the run, over what the source states, and when a workflow value is
+  built, over the real stages.
+- A help example written for this feature went back to a stage that had
+  `when=`; the new check rejected it before it ran.
+
+**Left to do.**
+
+1. Writer trial with the local Qwen (free): give the writer the stage doc
+   and count how many workflows use stages, how many first drafts pass,
+   and which check rejects the rest.
+2. Smoke test of the stage runner on the SWE tasks. It has only been
+   driven on the Doom task so far.
+
+These two decide whether a larger SWE run is worth its cost.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

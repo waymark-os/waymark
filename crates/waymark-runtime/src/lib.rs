@@ -46,6 +46,7 @@ mod stone_scope;
 mod stone_snapshots;
 mod stone_test_results;
 mod stone_typecheck;
+mod stone_workflow_check;
 mod stone_vm;
 #[cfg(test)]
 mod stone_vm_tests;

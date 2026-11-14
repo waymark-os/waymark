@@ -7,7 +7,9 @@
 # until the evidence is satisfied. A positive `max_actions` is an optional
 # parent-controlled ceiling; omitted or zero means no action limit. Explicit
 # stage `inputs` are available as typed, runtime-owned findings in
-# `step.stage_outputs`.
+# `step.stage_outputs`. When a later stage with `on_fail=` sent the workflow
+# back to this stage, `step.returned` holds the failed gate's summary and
+# last outcome; otherwise it is None.
 #
 # Extension seams:
 # - replace stage_agent_messages to change context selection or prompting;
@@ -640,7 +642,12 @@ def stage_agent_messages(step):
                 "resolved decision or the final bounded report. Treat "
                 "stage_outputs as the authoritative typed findings exported "
                 "by explicitly named input stages; consume them before "
-                "rediscovering the same facts. Treat "
+                "rediscovering the same facts. When returned is not null, a "
+                "later stage's gate failed and the workflow came back to this "
+                "stage: returned.failed_stage, returned.summary, and "
+                "returned.outcome say what failed. Change what this stage "
+                "produced so that gate can pass; do not repeat the earlier "
+                "result unchanged. Treat "
                 "stage_history as the completed action ledger and do not "
                 "repeat a successful probe unless new evidence requires it. "
                 "For localized changes to existing files, prefer edit with "
@@ -667,6 +674,7 @@ def stage_agent_messages(step):
                 "stage": step.stage,
                 "stage_goal": step.goal,
                 "stage_outputs": step.stage_outputs,
+                "returned": step.returned,
                 "decision": step.attempt,
                 "max_actions": step.max_actions,
                 "remaining_actions": stage_agent_remaining_actions(step),

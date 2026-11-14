@@ -156,9 +156,9 @@ report = workflow_run(workflow("build", build_artifact))"#,
     },
     StoneHelpEntry {
         name: "stage",
-        signature: r#"@stage(evidence: workflow_evidence_spec | callable, name: str? = None, goal: str? = None, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, max_actions: int = 1, checkpoint: str = "none")
+        signature: r#"@stage(evidence: workflow_evidence_spec | callable, name: str? = None, goal: str? = None, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, max_actions: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None)
 def name(step): ... -> workflow_stage"#,
-        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure.",
+        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure. on_fail=\"build\" sends the workflow back to the earlier stage `build` when this stage's evidence stays unsatisfied, at most max_returns times (1 to 8); that stage then runs again with step.returned holding the failed stage, its evidence summary, and its last outcome. when=f calls f(step) when the stage is reached and skips the stage on False.",
         examples: &[
             r#"def repair_artifact(step):
     return run(["sh", "-c", "printf ready > artifact.txt"])
@@ -169,20 +169,43 @@ def build_artifact(step):
 
 report = workflow_run(workflow("build", build_artifact))
 emit(report)"#,
+            r#"def wants_report(step):
+    return False
+
+@stage(evidence=file_nonempty("built.txt"))
+def build(step):
+    return run(["sh", "-c", "printf x >> built.txt"])
+
+@stage(evidence=file_nonempty("checked.txt"), inputs=["build"], on_fail="build", max_returns=2)
+def check(step):
+    return run(["sh", "-c", "test $(wc -c < built.txt) -ge 2 && printf ok > checked.txt"])
+
+@stage(evidence=file_nonempty("report.txt"), when=wants_report)
+def write_report(step):
+    return run(["sh", "-c", "printf done > report.txt"])
+
+report = workflow_run(workflow("build-and-check", build, check, write_report))
+emit({
+    "ok": report.ok,
+    "returns": [r.failed_stage + " -> " + r.returned_to for r in report.returns],
+    "statuses": [s.status for s in report.stages],
+})"#,
         ],
         avoid: &[
             "Use @stage(...) immediately above a one-argument def; stage(...) is not an ordinary runtime constructor.",
             "The decorated action and optional repair must return records with boolean ok fields.",
             "Stage advancement still depends only on evidence, never the action ok field.",
             "A checkpoint is created only after fresh satisfied evidence; an already-satisfied stage is not checkpointed again.",
+            "on_fail must name an earlier stage of the same workflow that has no when=; a mistake is rejected before the program runs. Going back does not undo workspace changes.",
+            "when= must return True or False. A skipped stage exports no findings, so a later stage that names it in inputs finds no entry for it in step.stage_outputs.",
             "Forkable checkpoints fail closed when the attempt uses an attached or mutable provider root; preserve setup in an immutable image or wait for a mutable snapshot provider.",
         ],
         aliases: &[],
     },
     StoneHelpEntry {
         name: "workflow_stage",
-        signature: r#"workflow_stage(name: str, evidence: callable, action: callable, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, checkpoint: str = "none") -> workflow_stage"#,
-        use_when: "Define one typed stage whose action may run only within a bounded evidence-check and optional repair cycle. inputs names at most eight earlier stages. A list imports all declared findings; a record maps each producer to selected field-kind pairs that are checked before execution and projected into step.stage_outputs.",
+        signature: r#"workflow_stage(name: str, evidence: callable, action: callable, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None) -> workflow_stage"#,
+        use_when: "Define one typed stage whose action may run only within a bounded evidence-check and optional repair cycle. inputs names at most eight earlier stages. A list imports all declared findings; a record maps each producer to selected field-kind pairs that are checked before execution and projected into step.stage_outputs. on_fail, max_returns, and when work as in @stage.",
         examples: &[
             r#"stage = workflow_stage(
     "artifact",
@@ -213,7 +236,7 @@ verify_stage = workflow_stage(
 plan = workflow("build-and-check", build_stage, verify_stage)"#],
         avoid: &[
             "Do not place workflows inside ordinary JSON/data records; pass them as first-class function arguments.",
-            "This initial primitive is sequential; parallel and cross-attempt stages are not implied.",
+            "Stages run in order. A stage's on_fail= can send the workflow back to an earlier stage and when= can skip a stage; parallel and cross-attempt stages are not implied.",
         ],
         aliases: &[],
     },
@@ -2096,6 +2119,7 @@ const STONE_HELP_TOPICS: &[StoneHelpTopic] = &[
             "A deterministic stage may contain ordinary Stone effects. `agent_loop()` must be its only executable action and resolves to a visible `def agent_loop(step)` callback, such as examples/scripts/standard_stage_agent.stone.",
             "The kernel calls that callback once per decision, checks every ensure contract after each returned action, and stops after max_actions; the callback receives goal, current missing evidence, previous outcome, and completed stages in step.",
             "A finish claim is only another returned action. It cannot advance a stage while evidence remains missing.",
+            "Add on_fail=\"fix\", max_returns=2 to a stage to go back to the earlier stage `fix` when its evidence stays missing; `fix` runs again and receives the failure in step.returned (failed_stage, summary, outcome), and every stage whose inputs name a stage that ran again runs again too. Add when=f to skip a stage when f(step) is False. Wiring mistakes (an input or on_fail that names no earlier stage, an input field the producer does not declare) are rejected before the program runs.",
             "A requested checkpoint is created only after fresh satisfied evidence. Later stages may therefore resume or branch from a verified semantic frontier.",
             "Workflow blocks lower to the same typed workflow_stage/workflow/workflow_run kernel as @stage declarations; there is no second workflow engine or author-facing DAG.",
         ],

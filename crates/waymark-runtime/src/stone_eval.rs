@@ -176,7 +176,8 @@ use stone_functions::{
     WorkflowEvidenceSourceValue as WorkflowEvidenceSource,
     WorkflowFindingEvidencePredicateValue as WorkflowFindingEvidencePredicate,
     WorkflowFindingSpecValue as WorkflowFindingSpec, WorkflowHandlerValue as WorkflowHandler,
-    WorkflowPatchValue as WorkflowPatch, WorkflowStageInputFieldValue as WorkflowStageInputField,
+    WorkflowPatchValue as WorkflowPatch, WorkflowStageEdgesValue as WorkflowStageEdges,
+    WorkflowStageInputFieldValue as WorkflowStageInputField,
     WorkflowStageInputValue as WorkflowStageInput, WorkflowStageValue as WorkflowStage,
     WorkflowValue as Workflow,
 };
@@ -1121,6 +1122,10 @@ fn eval_program_with_source_options(
         .state
         .handler_warnings
         .extend(crate::stone_evidence::unread_evidence_warnings(&program.statements));
+    evaluator
+        .state
+        .handler_warnings
+        .extend(crate::stone_workflow_check::warnings(&program.statements));
     let pipeline = match entrypoint {
         Some(entrypoint) if !entrypoint.is_empty() => {
             evaluator.eval_entrypoint_program(program, input, entrypoint)
@@ -7361,9 +7366,15 @@ impl Evaluator<'_> {
             .map(|expression| self.eval_workflow_checkpoint_policy(expression, "@stage"))
             .transpose()?
             .unwrap_or(WorkflowCheckpointPolicy::None);
+        let edges = self.eval_workflow_stage_edges(
+            decorator.on_fail.as_ref(),
+            decorator.max_returns.as_ref(),
+            decorator.when.as_ref(),
+            &format!("stage `{name}`"),
+        )?;
         Ok(WorkflowStage {
             name,
-            metadata: WorkflowStage::new_metadata(goal, inputs),
+            metadata: WorkflowStage::new_metadata(goal, inputs, edges),
             agent_loop,
             evidence,
             action: WorkflowHandler::NamedFunction(function.name.clone()),
@@ -7396,6 +7407,9 @@ impl Evaluator<'_> {
         let mut max_actions = 0_u32;
         let mut explicit_max_attempts = false;
         let mut checkpoint = WorkflowCheckpointPolicy::None;
+        let mut on_fail = None;
+        let mut max_returns = None;
+        let mut when = None;
         let mut seen = HashSet::new();
         for (field, expression) in &call.named {
             if !seen.insert(field.as_str()) {
@@ -7435,9 +7449,12 @@ impl Evaluator<'_> {
                     checkpoint =
                         self.eval_workflow_checkpoint_policy(expression, "workflow_stage")?;
                 }
+                "on_fail" => on_fail = Some(expression),
+                "max_returns" => max_returns = Some(expression),
+                "when" => when = Some(expression),
                 other => {
                     return Err(workflow_error(format!(
-                        "unsupported workflow_stage() field `{other}`; expected evidence, goal, inputs, agent_loop, action, repair, max_attempts, max_actions, or checkpoint"
+                        "unsupported workflow_stage() field `{other}`; expected evidence, goal, inputs, agent_loop, action, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, or when"
                     )));
                 }
             }
@@ -7453,9 +7470,11 @@ impl Evaluator<'_> {
             }
             max_attempts = max_actions;
         }
+        let edges =
+            self.eval_workflow_stage_edges(on_fail, max_returns, when, &format!("stage `{name}`"))?;
         Ok(RuntimeValue::WorkflowStage(Box::new(WorkflowStage {
             name,
-            metadata: WorkflowStage::new_metadata(goal, inputs),
+            metadata: WorkflowStage::new_metadata(goal, inputs, edges),
             agent_loop,
             evidence,
             action,
@@ -7498,6 +7517,64 @@ impl Evaluator<'_> {
                 runtime_type_name(&other)
             ))),
         }
+    }
+
+    /// The stage fields that make a workflow more than a straight line:
+    /// `on_fail=` with `max_returns=`, and `when=`.
+    fn eval_workflow_stage_edges(
+        &mut self,
+        on_fail: Option<&Expr>,
+        max_returns: Option<&Expr>,
+        when: Option<&Expr>,
+        context: &str,
+    ) -> Result<WorkflowStageEdges, ShellError> {
+        let on_fail = match on_fail {
+            None | Some(Expr::None) => None,
+            Some(expression) => {
+                let value = self
+                    .eval_expr_value(expression)?
+                    .into_nu_value(&format!("{context} on_fail"))?;
+                let Value::String { val: target, .. } = value else {
+                    return Err(workflow_error(format!(
+                        "{context} on_fail must be the name of an earlier stage, as a string"
+                    )));
+                };
+                validate_workflow_name(&target, "on_fail stage")?;
+                Some(target)
+            }
+        };
+        let max_returns = match max_returns {
+            None => u32::from(on_fail.is_some()),
+            Some(_) if on_fail.is_none() => {
+                return Err(workflow_error(format!(
+                    "{context} max_returns needs on_fail=: it bounds how many times the stage may send the workflow back to the on_fail stage"
+                )));
+            }
+            Some(expression) => {
+                let value = self
+                    .eval_expr_value(expression)?
+                    .into_nu_value(&format!("{context} max_returns"))?;
+                let returns = value_to_limit(&value, &format!("{context} max_returns"))?;
+                const MAX_WORKFLOW_RETURNS: u32 = crate::stone_workflow_check::MAX_WORKFLOW_RETURNS;
+                match u32::try_from(returns) {
+                    Ok(returns) if (1..=MAX_WORKFLOW_RETURNS).contains(&returns) => returns,
+                    _ => {
+                        return Err(workflow_error(format!(
+                            "{context} max_returns must be between 1 and {MAX_WORKFLOW_RETURNS}"
+                        )));
+                    }
+                }
+            }
+        };
+        let when = match when {
+            None | Some(Expr::None) => None,
+            Some(expression) => Some(self.eval_workflow_handler("when", expression)?),
+        };
+        Ok(WorkflowStageEdges {
+            on_fail,
+            max_returns,
+            when,
+        })
     }
 
     fn eval_workflow_max_attempts(
@@ -7705,7 +7782,6 @@ impl Evaluator<'_> {
             .and_then(|value| value_to_string(&value, "workflow name"))?;
         validate_workflow_name(&name, "workflow")?;
         let mut stages = Vec::with_capacity(call.positional.len() - 1);
-        let mut names = HashSet::new();
         for expression in &call.positional[1..] {
             let value = self.eval_expr_value(expression)?;
             let RuntimeValue::WorkflowStage(stage) = value else {
@@ -7714,43 +7790,13 @@ impl Evaluator<'_> {
                     runtime_type_name(&value)
                 )));
             };
-            for input in stage.inputs() {
-                if !names.contains(&input.stage) {
-                    return Err(workflow_error(format!(
-                        "workflow `{name}` stage `{}` input `{}` must name an earlier stage in the same workflow",
-                        stage.name, input.stage
-                    )));
-                }
-                if let Some(fields) = &input.fields {
-                    let producer = stages
-                        .iter()
-                        .find(|candidate: &&WorkflowStage| candidate.name == input.stage)
-                        .expect("input stage membership was checked above");
-                    let mut specs = Vec::new();
-                    workflow_resolved_decision_specs(&producer.evidence, &mut specs);
-                    for field in fields {
-                        let Some(spec) = specs.iter().find(|spec| spec.name == field.name) else {
-                            return Err(workflow_error(format!(
-                                "workflow `{name}` stage `{}` input `{}.{}` is not declared by the producer's resolved decision contract",
-                                stage.name, input.stage, field.name
-                            )));
-                        };
-                        if spec.kind != field.kind {
-                            return Err(workflow_error(format!(
-                                "workflow `{name}` stage `{}` input `{}.{}` expects kind `{}`, but the producer declares `{}`",
-                                stage.name, input.stage, field.name, field.kind, spec.kind
-                            )));
-                        }
-                    }
-                }
-            }
-            if !names.insert(stage.name.clone()) {
-                return Err(workflow_error(format!(
-                    "workflow `{name}` has duplicate stage `{}`",
-                    stage.name
-                )));
-            }
             stages.push(*stage);
+        }
+        if let Some((_, problem)) = crate::stone_workflow_check::wiring_problem(
+            &name,
+            &workflow_stage_views(&stages),
+        ) {
+            return Err(workflow_error(problem));
         }
         Ok(RuntimeValue::Workflow(Box::new(Workflow {
             name,
@@ -7891,6 +7937,7 @@ impl Evaluator<'_> {
         }
         let replacement_name = replacement.name.clone();
         workflow.stages[target_index] = *replacement;
+        validate_workflow_edges(&workflow.name, &workflow.stages)?;
         workflow.patches.push(WorkflowPatch {
             target,
             replacement: replacement_name,
@@ -7980,19 +8027,115 @@ impl Evaluator<'_> {
     }
 
     fn run_workflow(&mut self, workflow: &Workflow) -> Result<Value, ShellError> {
-        let mut completed = Vec::with_capacity(workflow.stages.len());
+        let stage_count = workflow.stages.len();
+        validate_workflow_edges(&workflow.name, &workflow.stages)?;
+        let reports_returns = workflow
+            .stages
+            .iter()
+            .any(|stage| stage.edges().on_fail.is_some());
+        let mut completed: Vec<String> = Vec::with_capacity(stage_count);
         let mut stage_outputs = Record::new();
-        let mut reports = Vec::with_capacity(workflow.stages.len());
+        // The latest report of each stage, in stage order.
+        let mut reports: Vec<Option<Value>> = vec![None; stage_count];
+        // Returns each stage has used, and one bounded record per return.
+        let mut returns_used = vec![0_u32; stage_count];
+        let mut returns: Vec<Value> = Vec::new();
+        // The findings and probes each stage held when it last ran.
+        let mut saved_state: Vec<Option<(Record, Record)>> = vec![None; stage_count];
+        // A clock of stage actions: when each stage last acted and last
+        // started. A stage whose input acted after it last started was
+        // given something that may have changed.
+        let mut clock = 1_u64;
+        let mut acted_at = vec![0_u64; stage_count];
+        let mut started_at = vec![0_u64; stage_count];
+        // What sent the workflow back, for the stage it went back to.
+        let mut pending_return: Option<Value> = None;
 
-        for (stage_index, stage) in workflow.stages.iter().enumerate() {
+        let mut stage_index = 0;
+        while stage_index < stage_count {
+            let stage = &workflow.stages[stage_index];
+            let returned = pending_return.take();
+            let input_changed = started_at[stage_index] != 0
+                && stage.inputs().iter().any(|input| {
+                    workflow
+                        .stages
+                        .iter()
+                        .position(|candidate| candidate.name == input.stage)
+                        .is_some_and(|producer| acted_at[producer] > started_at[stage_index])
+                });
+            // After a return, the stage gone back to and every stage whose
+            // input ran again take at least one action even when their gate
+            // already holds: the gate may hold from the round that failed.
+            let must_act = returned.is_some() || input_changed;
+            started_at[stage_index] = clock;
+
+            if let Some(condition) = stage.edges().when.as_ref() {
+                let context = workflow_context_value(
+                    workflow,
+                    stage,
+                    stage_index,
+                    "when",
+                    0,
+                    &completed,
+                    &stage_outputs,
+                    None,
+                    &Record::new(),
+                    &Record::new(),
+                    None,
+                    returned.as_ref(),
+                );
+                let applies = self
+                    .invoke_workflow_handler(condition, context)
+                    .and_then(|value| value.into_nu_value("when"))
+                    .map_err(|error| workflow_callback_error(workflow, stage, "when", error))?;
+                let Value::Bool { val: applies, .. } = applies else {
+                    return Err(workflow_error(format!(
+                        "workflow `{}` stage `{}` when= must return True or False, got {}",
+                        workflow.name,
+                        stage.name,
+                        applies.get_type()
+                    )));
+                };
+                if !applies {
+                    stage_outputs.remove(&stage.name);
+                    completed.retain(|name| name != &stage.name);
+                    let evidence = WorkflowEvidence {
+                        satisfied: false,
+                        summary: "the stage's when= condition was false, so the stage did not run"
+                            .to_string(),
+                        references: Vec::new(),
+                    };
+                    let checkpoint = WorkflowCheckpointResult::skipped(
+                        stage.checkpoint,
+                        "stage was skipped by its when= condition",
+                    );
+                    reports[stage_index] = Some(workflow_stage_report(
+                        stage,
+                        "skipped",
+                        0,
+                        0,
+                        0,
+                        &evidence,
+                        None,
+                        None,
+                        &Record::new(),
+                        &Record::new(),
+                        &checkpoint,
+                    ));
+                    stage_index += 1;
+                    continue;
+                }
+            }
+
             let mut checks = 0_u32;
             let mut attempts = 0_u32;
             let mut repairs = 0_u32;
             let mut last_action = None;
             let mut last_repair = None;
             let mut latest_outcome = None;
-            let mut finding_state = Record::new();
-            let mut probe_state = Record::new();
+            // A stage that runs again starts from what it recorded last time.
+            let (mut finding_state, mut probe_state) =
+                saved_state[stage_index].take().unwrap_or_default();
             let mut resolved_finding_specs = Vec::new();
             workflow_resolved_decision_specs(&stage.evidence, &mut resolved_finding_specs);
             let resolved_finding_names = resolved_finding_specs
@@ -8012,21 +8155,24 @@ impl Evaluator<'_> {
                 &finding_state,
                 &probe_state,
                 None,
+                returned.as_ref(),
             );
             let mut evidence =
                 self.invoke_workflow_evidence_handler(workflow, stage, "evidence_pre", context)?;
             checks += 1;
-            if evidence.satisfied {
+            if evidence.satisfied && !must_act {
                 stage_outputs.insert(
                     stage.name.clone(),
                     workflow_stage_output(stage, &finding_state),
                 );
-                completed.push(stage.name.clone());
+                if !completed.contains(&stage.name) {
+                    completed.push(stage.name.clone());
+                }
                 let checkpoint = WorkflowCheckpointResult::skipped(
                     stage.checkpoint,
                     "stage was already satisfied; no fresh stage transition was checkpointed",
                 );
-                reports.push(workflow_stage_report(
+                reports[stage_index] = Some(workflow_stage_report(
                     stage,
                     "already_satisfied",
                     attempts,
@@ -8039,6 +8185,8 @@ impl Evaluator<'_> {
                     &probe_state,
                     &checkpoint,
                 ));
+                saved_state[stage_index] = Some((finding_state, probe_state));
+                stage_index += 1;
                 continue;
             }
 
@@ -8058,6 +8206,7 @@ impl Evaluator<'_> {
                     &finding_state,
                     &probe_state,
                     latest_outcome.as_ref(),
+                    returned.as_ref(),
                 );
                 let action = self.invoke_workflow_action_handler(
                     workflow,
@@ -8066,6 +8215,8 @@ impl Evaluator<'_> {
                     &stage.action,
                     context,
                 )?;
+                clock += 1;
+                acted_at[stage_index] = clock;
                 merge_workflow_finding_updates(
                     &mut finding_state,
                     &mut probe_state,
@@ -8090,6 +8241,7 @@ impl Evaluator<'_> {
                     &finding_state,
                     &probe_state,
                     latest_outcome.as_ref(),
+                    returned.as_ref(),
                 );
                 evidence = self.invoke_workflow_evidence_handler(
                     workflow,
@@ -8117,6 +8269,7 @@ impl Evaluator<'_> {
                         &finding_state,
                         &probe_state,
                         latest_outcome.as_ref(),
+                        returned.as_ref(),
                     );
                     let repair = self.invoke_workflow_action_handler(
                         workflow,
@@ -8149,6 +8302,7 @@ impl Evaluator<'_> {
                         &finding_state,
                         &probe_state,
                         latest_outcome.as_ref(),
+                        returned.as_ref(),
                     );
                     evidence = self.invoke_workflow_evidence_handler(
                         workflow,
@@ -8176,7 +8330,7 @@ impl Evaluator<'_> {
             if stage_completed {
                 let checkpoint = self.create_workflow_stage_checkpoint(workflow, stage);
                 if checkpoint.is_failed() {
-                    reports.push(workflow_stage_report(
+                    reports[stage_index] = Some(workflow_stage_report(
                         stage,
                         "checkpoint_failed",
                         attempts,
@@ -8194,15 +8348,18 @@ impl Evaluator<'_> {
                         false,
                         Some(&stage.name),
                         completed,
-                        reports,
+                        reports.into_iter().flatten().collect(),
+                        reports_returns.then_some(returns),
                     ));
                 }
                 stage_outputs.insert(
                     stage.name.clone(),
                     workflow_stage_output(stage, &finding_state),
                 );
-                completed.push(stage.name.clone());
-                reports.push(workflow_stage_report(
+                if !completed.contains(&stage.name) {
+                    completed.push(stage.name.clone());
+                }
+                reports[stage_index] = Some(workflow_stage_report(
                     stage,
                     "completed",
                     attempts,
@@ -8215,6 +8372,8 @@ impl Evaluator<'_> {
                     &probe_state,
                     &checkpoint,
                 ));
+                saved_state[stage_index] = Some((finding_state, probe_state));
+                stage_index += 1;
                 continue;
             }
 
@@ -8222,7 +8381,8 @@ impl Evaluator<'_> {
                 stage.checkpoint,
                 "stage evidence remained unsatisfied",
             );
-            reports.push(workflow_stage_report(
+            let failed_outcome = last_repair.clone().or_else(|| last_action.clone());
+            reports[stage_index] = Some(workflow_stage_report(
                 stage,
                 "failed",
                 attempts,
@@ -8235,17 +8395,54 @@ impl Evaluator<'_> {
                 &probe_state,
                 &checkpoint,
             ));
-            return Ok(workflow_report_value(
-                workflow,
-                false,
-                Some(&stage.name),
-                completed,
-                reports,
-            ));
+            saved_state[stage_index] = Some((finding_state, probe_state));
+
+            // Go back to the declared earlier stage while returns remain.
+            let edges = stage.edges();
+            let target = edges
+                .on_fail
+                .as_deref()
+                .filter(|_| returns_used[stage_index] < edges.max_returns)
+                .and_then(|target| {
+                    workflow.stages[..stage_index]
+                        .iter()
+                        .position(|candidate| candidate.name == target)
+                });
+            let Some(target_index) = target else {
+                return Ok(workflow_report_value(
+                    workflow,
+                    false,
+                    Some(&stage.name),
+                    completed,
+                    reports.into_iter().flatten().collect(),
+                    reports_returns.then_some(returns),
+                ));
+            };
+            returns_used[stage_index] += 1;
+            let record = workflow_return_value(
+                stage,
+                &workflow.stages[target_index],
+                returns_used[stage_index],
+                &evidence,
+                failed_outcome,
+            );
+            returns.push(record.clone());
+            pending_return = Some(record);
+            // Everything from the target on is decided again in this round.
+            for later in &workflow.stages[target_index..] {
+                stage_outputs.remove(&later.name);
+                completed.retain(|name| name != &later.name);
+            }
+            stage_index = target_index;
         }
 
         Ok(workflow_report_value(
-            workflow, true, None, completed, reports,
+            workflow,
+            true,
+            None,
+            completed,
+            reports.into_iter().flatten().collect(),
+            reports_returns.then_some(returns),
         ))
     }
 
@@ -16647,6 +16844,53 @@ fn function_accepts_arity(function: &FunctionDef, arity: usize) -> bool {
     (required..=function.params.len()).contains(&arity)
 }
 
+/// The stages as the wiring rules see them (`stone_workflow_check`).
+fn workflow_stage_views(stages: &[WorkflowStage]) -> Vec<crate::stone_workflow_check::StageView<'_>> {
+    use crate::stone_workflow_check::{InputView, StageView};
+    stages
+        .iter()
+        .map(|stage| {
+            let mut specs = Vec::new();
+            workflow_resolved_decision_specs(&stage.evidence, &mut specs);
+            StageView {
+                name: &stage.name,
+                inputs: Some(
+                    stage
+                        .inputs()
+                        .iter()
+                        .map(|input| InputView {
+                            stage: &input.stage,
+                            fields: input.fields.as_ref().map(|fields| {
+                                fields
+                                    .iter()
+                                    .map(|field| (field.name.as_str(), field.kind.as_str()))
+                                    .collect()
+                            }),
+                        })
+                        .collect(),
+                ),
+                findings: Some(
+                    specs
+                        .iter()
+                        .map(|spec| (spec.name.as_str(), spec.kind.as_str()))
+                        .collect(),
+                ),
+                on_fail: stage.edges().on_fail.as_deref(),
+                has_when: stage.edges().when.is_some(),
+            }
+        })
+        .collect()
+}
+
+/// `on_fail` must still name an earlier stage without a condition; a patch
+/// may have replaced the stage it named.
+fn validate_workflow_edges(workflow: &str, stages: &[WorkflowStage]) -> Result<(), ShellError> {
+    match crate::stone_workflow_check::edge_problem(workflow, &workflow_stage_views(stages)) {
+        Some((_, problem)) => Err(workflow_error(problem)),
+        None => Ok(()),
+    }
+}
+
 fn validate_workflow_name(name: &str, kind: &str) -> Result<(), ShellError> {
     let length = name.chars().count();
     if name.trim().is_empty() {
@@ -18254,6 +18498,7 @@ fn workflow_context_value(
     finding_state: &Record,
     probe_state: &Record,
     outcome: Option<&Value>,
+    returned: Option<&Value>,
 ) -> Value {
     let span = Span::unknown();
     let mut record = Record::new();
@@ -18317,6 +18562,11 @@ fn workflow_context_value(
         }
     }
     record.push("stage_outputs", Value::record(stage_outputs, span));
+    // Set only for the stage a failed later stage sent the workflow back to.
+    record.push(
+        "returned",
+        returned.cloned().unwrap_or_else(|| Value::nothing(span)),
+    );
     record.push(
         "evidence",
         evidence
@@ -18717,6 +18967,7 @@ fn workflow_report_value(
     failed_stage: Option<&str>,
     completed_stages: Vec<String>,
     stages: Vec<Value>,
+    returns: Option<Vec<Value>>,
 ) -> Value {
     let span = Span::unknown();
     let mut record = Record::new();
@@ -18761,6 +19012,35 @@ fn workflow_report_value(
         ),
     );
     record.push("stages", Value::list(stages, span));
+    // Present only when some stage declares on_fail, so the report of a
+    // straight-line workflow is what it always was.
+    if let Some(returns) = returns {
+        record.push("returns", Value::list(returns, span));
+    }
+    Value::record(record, span)
+}
+
+/// One return: which stage failed, where the workflow went back to, and the
+/// bounded evidence of the failure. The stage gone back to reads it as
+/// `step.returned`; the report lists every one under `returns`.
+fn workflow_return_value(
+    failed: &WorkflowStage,
+    target: &WorkflowStage,
+    round: u32,
+    evidence: &WorkflowEvidence,
+    outcome: Option<Value>,
+) -> Value {
+    let span = Span::unknown();
+    let mut record = Record::new();
+    record.push("failed_stage", Value::string(failed.name.clone(), span));
+    record.push("returned_to", Value::string(target.name.clone(), span));
+    record.push("round", Value::int(round as i64, span));
+    record.push(
+        "max_returns",
+        Value::int(failed.edges().max_returns as i64, span),
+    );
+    record.push("summary", Value::string(evidence.summary.clone(), span));
+    record.push("outcome", outcome.unwrap_or_else(|| Value::nothing(span)));
     Value::record(record, span)
 }
 
@@ -26343,6 +26623,278 @@ emit({
             })
         );
         cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_goes_back_to_an_earlier_stage_when_a_later_gate_fails() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-on-fail")?;
+        // `verify` passes only once `fix` has acted three times, so the
+        // workflow goes back twice. `test` takes `fix` as input and runs
+        // again each round; `lint` does not and keeps its satisfied gate.
+        let program = lower_source(
+            r#"log = []
+
+workflow fix_issue:
+    stage locate(goal="find the file"):
+        log.append("locate")
+        run(["sh", "-c", "printf found > located.txt"])
+        ensure file_nonempty("located.txt")
+
+    stage fix(goal="edit the code", inputs=["locate"]):
+        why = "first" if __stone_step.returned is None else __stone_step.returned.failed_stage + " round " + str(__stone_step.returned.round)
+        log.append("fix: " + why)
+        run(["sh", "-c", "printf x >> fix.txt"])
+        ensure file_nonempty("fix.txt")
+
+    stage lint(goal="check style"):
+        log.append("lint")
+        run(["sh", "-c", "printf l >> lint.txt"])
+        ensure file_nonempty("lint.txt")
+
+    stage test(goal="run the focused test", inputs=["fix"]):
+        log.append("test")
+        run(["sh", "-c", "printf t >> test.txt"])
+        ensure file_nonempty("test.txt")
+
+    stage verify(goal="run the whole suite", inputs=["fix"], on_fail="fix", max_returns=2):
+        log.append("verify")
+        run(["sh", "-c", "test $(wc -c < fix.txt) -ge 3 && printf ok > verified.txt"])
+        ensure file_nonempty("verified.txt")
+
+report = workflow_run(fix_issue)
+emit({
+    "ok": report.ok,
+    "log": log,
+    "statuses": {s.name: s.status for s in report.stages},
+    "completed": report.completed_stages,
+    "returns": report.returns,
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true));
+        assert_eq!(
+            value["log"],
+            json_value!([
+                "locate",
+                "fix: first",
+                "lint",
+                "test",
+                "verify",
+                "fix: verify round 1",
+                "test",
+                "verify",
+                "fix: verify round 2",
+                "test",
+                "verify"
+            ])
+        );
+        assert_eq!(
+            value["statuses"],
+            json_value!({
+                "locate": "completed",
+                "fix": "completed",
+                "lint": "already_satisfied",
+                "test": "completed",
+                "verify": "completed",
+            })
+        );
+        assert_eq!(
+            value["completed"],
+            json_value!(["locate", "fix", "lint", "test", "verify"])
+        );
+        let returns = value["returns"].as_array().expect("returns");
+        assert_eq!(returns.len(), 2);
+        assert_eq!(returns[1]["failed_stage"], json_value!("verify"));
+        assert_eq!(returns[1]["returned_to"], json_value!("fix"));
+        assert_eq!(returns[1]["round"], json_value!(2));
+        assert_eq!(returns[1]["max_returns"], json_value!(2));
+        assert!(
+            returns[1]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("verified.txt")),
+            "{returns:?}"
+        );
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_ends_failed_when_its_returns_are_used_up() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-on-fail-bound")?;
+        let program = lower_source(
+            r#"log = []
+
+workflow task:
+    stage fix(goal="edit"):
+        log.append("fix")
+        run(["sh", "-c", "printf x >> fix.txt"])
+        ensure file_nonempty("fix.txt")
+
+    stage verify(goal="verify", on_fail="fix"):
+        log.append("verify")
+        ensure file_nonempty("never.txt")
+
+workflow plain:
+    stage only(goal="edit"):
+        run(["sh", "-c", "printf x >> fix.txt"])
+        ensure file_nonempty("fix.txt")
+
+report = workflow_run(task)
+straight = workflow_run(plain)
+emit({
+    "ok": report.ok,
+    "failed_stage": report.failed_stage,
+    "log": log,
+    "returns": len(report.returns),
+    "verify": report.stages[1].status,
+    "straight": straight,
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(false));
+        assert_eq!(value["failed_stage"], json_value!("verify"));
+        // max_returns defaults to 1: one way back, then the workflow ends.
+        assert_eq!(value["log"], json_value!(["fix", "verify", "fix", "verify"]));
+        assert_eq!(value["returns"], json_value!(1));
+        assert_eq!(value["verify"], json_value!("failed"));
+        // A workflow without on_fail reports what it always did.
+        assert!(value["straight"].get("returns").is_none(), "{value}");
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_when_skips_a_stage_and_withholds_its_output() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-when")?;
+        let program = lower_source(
+            r#"seen = []
+
+def never(step):
+    return False
+
+def always(step):
+    return step.stage == "build"
+
+workflow task:
+    stage repro(goal="reproduce", when=never):
+        seen.append("repro ran")
+        run(["sh", "-c", "printf r > repro.txt"])
+        ensure file_nonempty("repro.txt")
+
+    stage build(goal="build", inputs=["repro"], when=always):
+        seen.append(sorted(__stone_step.stage_outputs.keys()))
+        run(["sh", "-c", "printf b > build.txt"])
+        ensure file_nonempty("build.txt")
+
+report = workflow_run(task)
+emit({
+    "ok": report.ok,
+    "completed": report.completed_stages,
+    "repro": report.stages[0],
+    "build": report.stages[1].status,
+    "seen": seen,
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true));
+        assert_eq!(value["completed"], json_value!(["build"]));
+        assert_eq!(value["repro"]["status"], json_value!("skipped"));
+        assert_eq!(value["repro"]["attempts"], json_value!(0));
+        assert_eq!(value["repro"]["checks"], json_value!(0));
+        assert_eq!(value["build"], json_value!("completed"));
+        // The skipped stage exported nothing to the stage that names it.
+        // It also took no action.
+        assert_eq!(value["seen"], json_value!([[]]));
+        cleanup_dir(&root);
+
+        let (engine_state, mut stack, root) = test_engine("workflow-when-type")?;
+        let program = lower_source(
+            r#"def maybe(step):
+    return "yes"
+
+workflow task:
+    stage build(goal="build", when=maybe):
+        ensure file_nonempty("build.txt")
+
+report = workflow_run(task)
+"#,
+        )?;
+        let error = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())
+            .expect_err("when must return a bool");
+        let detail = format!("{error:?}");
+        assert!(
+            detail.contains("stage `build` when= must return True or False"),
+            "{detail}"
+        );
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn workflow_edges_reject_targets_that_cannot_be_gone_back_to() -> Result<(), ShellError> {
+        let stage = |name: &str, fields: &str| {
+            format!(
+                "    stage {name}(goal=\"{name}\"{fields}):\n        ensure file_nonempty(\"{name}.txt\")\n\n"
+            )
+        };
+        let cases = [
+            (
+                "itself",
+                String::new(),
+                stage("fix", "") + &stage("verify", ", on_fail=\"verify\""),
+                "a stage cannot go back to itself",
+            ),
+            (
+                "later",
+                String::new(),
+                stage("fix", ", on_fail=\"verify\"") + &stage("verify", ""),
+                "it is the first stage, so there is nothing to go back to",
+            ),
+            (
+                "unknown",
+                String::new(),
+                stage("fix", "") + &stage("verify", ", on_fail=\"repair\""),
+                "no stage is named `repair`; earlier stages: fix",
+            ),
+            (
+                "conditional",
+                "def cond(step):\n    return True\n\n".to_string(),
+                stage("fix", ", when=cond") + &stage("verify", ", on_fail=\"fix\""),
+                "stage `fix` has when=, so it could be skipped",
+            ),
+            (
+                "bound-alone",
+                String::new(),
+                stage("fix", ", max_returns=2"),
+                "max_returns needs on_fail=",
+            ),
+            (
+                "bound-range",
+                String::new(),
+                stage("fix", "") + &stage("verify", ", on_fail=\"fix\", max_returns=9"),
+                "max_returns must be between 1 and 8",
+            ),
+        ];
+        for (label, prelude, stages, expected) in cases {
+            let source = format!("{prelude}workflow task:\n{stages}report = workflow_run(task)\n");
+            let (engine_state, mut stack, root) = test_engine(&format!("workflow-edge-{label}"))?;
+            let program = lower_source(&source)?;
+            let error = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())
+                .expect_err(label);
+            let detail = format!("{error:?}");
+            assert!(detail.contains(expected), "{label}: {detail}");
+            cleanup_dir(&root);
+        }
         Ok(())
     }
 

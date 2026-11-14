@@ -38,9 +38,11 @@ condition, a `for`'s iterable.
 
 Errors found before the program runs (syntax errors, unsupported Python
 forms such as `global` or `del`, scope errors, unknown names, functions, or
-error types, missing modules or module names, and the type check in
-"Type Check Before The Run") carry a one-frame `trace` naming the
-statement, in the program or in the module where it is. A syntax error at
+error types, missing modules or module names, the type check in
+"Type Check Before The Run", and workflow wiring mistakes) carry a one-frame
+`trace` naming the statement, in the program or in the module where it is.
+In a `workflow` block the frame names the line as written, for example the
+`stage` header that states the mistake. A syntax error at
 the end of the file, such as an unclosed bracket, names the last line with
 code.
 
@@ -786,6 +788,31 @@ this syntax to the same typed representation exposed explicitly by
 `workflow_stage(...)`. `workflow_run(...)` checks evidence before and after
 each action and optional repair, and advances only when it is satisfied. An
 action's `ok` field is required input but is never completion proof by itself.
+
+A workflow is an ordered list of stages with two optional departures from
+running each stage once, in order:
+
+- `on_fail="fix"` on a stage sends the workflow back to the earlier stage
+  `fix` when the stage's evidence stays unsatisfied, at most `max_returns`
+  times (default 1, at most 8). `fix` runs again and reads what failed in
+  `step.returned` (`failed_stage`, `returned_to`, `round`, `max_returns`,
+  `summary`, `outcome`); for every other stage `step.returned` is `None`.
+  A stage whose `inputs` name a stage that ran again runs again too. The
+  workspace is not rolled back. The report lists each return under
+  `returns` when some stage declares `on_fail`.
+- `when=f` on a stage calls `f(step)` when the stage is reached. It must
+  return `True` or `False`; `False` skips the stage, which is then reported
+  as `skipped` and exports no findings.
+
+Wiring mistakes that the source states are rejected before the program
+runs: an input or `on_fail` that names no earlier stage, an input field
+the producing stage does not declare or declares with another kind,
+`on_fail` to a stage that has `when=`, and a bad `max_returns`. This covers
+`workflow` blocks and `workflow("name", a, b)` calls whose stages are
+top-level `@stage` functions; anything computed is checked when the
+workflow value is built. A stage that takes input from a stage with
+`when=` is a warning in `diagnostics.warnings`.
+
 See
 [Stone Typed Workflows](STONE_TYPED_WORKFLOWS.md) and the
 [`typed_evidence_workflow.stone`](../examples/scripts/typed_evidence_workflow.stone)
@@ -1114,8 +1141,12 @@ says so with `result.effects.enforced == False`.
   result record derives satisfaction from `ok`, retains a bounded failure
   diagnostic, and clears success references on failure. Satisfied evidence
   requires at least one reference.
-- `@stage(evidence=..., repair=None, max_attempts=1, checkpoint="none")`:
+- `@stage(evidence=..., repair=None, max_attempts=1, checkpoint="none",
+  on_fail=None, max_returns=1, when=None)`:
   declare the following one-argument action function as a named typed stage.
+  `on_fail` names the earlier stage to go back to when this stage's evidence
+  stays unsatisfied, `max_returns` bounds how often, and `when` is a
+  one-argument function whose `False` skips the stage.
   `checkpoint="workspace"` preserves a freshly proved workspace and bounded
   attempt-memory frontier in Gateway mode and reports an opaque checkpoint
   reference. `checkpoint="forkable"` also requires the active provider to
@@ -1134,10 +1165,11 @@ says so with `result.effects.enforced == False`.
 - `file_nonempty(path)`: declare a lazy non-empty regular-file proof whose
   evidence reference is generated from the authoritative workspace probe.
 - `workflow_stage(name, evidence=..., action=..., repair=None,
-  max_attempts=1, checkpoint="none")`: define one bounded
-  evidence/action/repair stage.
+  max_attempts=1, checkpoint="none", on_fail=None, max_returns=1,
+  when=None)`: define one bounded evidence/action/repair stage.
 - `workflow(name, stage, ...)`, `workflow_run(plan)`: compose and execute
-  sequential evidence-gated stages, returning a compact structured report.
+  evidence-gated stages in order, going back or skipping where a stage
+  declares `on_fail` or `when`, and return a compact structured report.
 - `read_text(path)`, `write_text(path, text)`: text file I/O.
 - `read_json(path)`, `write_json(path, value)`: JSON file I/O.
 - `read_jsonl(path)`, `write_jsonl(path, rows)`: JSONL file I/O.

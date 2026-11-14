@@ -679,6 +679,9 @@ impl<'a> Checker<'a> {
                 stage.max_attempts.as_ref(),
                 stage.max_actions.as_ref(),
                 stage.checkpoint.as_ref(),
+                stage.on_fail.as_ref(),
+                stage.max_returns.as_ref(),
+                stage.when.as_ref(),
             ]
             .into_iter()
             .flatten()

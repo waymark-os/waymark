@@ -442,6 +442,9 @@ fn resolve_stmt(statement: &mut Stmt, stack: &mut Ctx, reads: &mut Names) -> Res
                         stage.max_attempts.as_mut(),
                         stage.max_actions.as_mut(),
                         stage.checkpoint.as_mut(),
+                        stage.on_fail.as_mut(),
+                        stage.max_returns.as_mut(),
+                        stage.when.as_mut(),
                     ]
                     .into_iter()
                     .flatten()

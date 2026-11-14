@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Workflow wiring: every stage input and every way back names something an
+//! earlier stage provides.
+//!
+//! The rules are stated once, over a plain view of the stages
+//! ([`wiring_problem`]), and used twice:
+//!
+//! - when a workflow value is built (`workflow(...)`, `workflow_patch(...)`),
+//!   over the real stage values;
+//! - before the program runs ([`check_program`]), over what the source
+//!   states as literals: a `workflow name:` block, or a top-level
+//!   `workflow("name", a, b)` call whose stages are names of top-level
+//!   `@stage` functions.
+//!
+//! The before-run check only compares declared names. Whatever the source
+//! does not state as a literal (a computed `inputs=`, an evidence function,
+//! a stage built with `workflow_stage(...)`) is left to the run, where the
+//! same rules apply to the real values.
+
+use std::collections::{HashMap, HashSet};
+
+use nu_protocol::{shell_error::generic::GenericError, ShellError};
+
+use crate::stone_ast::{
+    at_statement, locate_in, AssignTarget, Block, Call, Expr, FunctionDef, Program, Stmt,
+};
+use crate::stone_record_access::for_each_child;
+
+/// The most times one stage may send its workflow back (`max_returns`).
+pub(crate) const MAX_WORKFLOW_RETURNS: u32 = 8;
+
+/// One input of a stage: the producing stage and, when the consumer selects
+/// fields, each field with the kind it expects.
+pub(crate) struct InputView<'a> {
+    pub(crate) stage: &'a str,
+    pub(crate) fields: Option<Vec<(&'a str, &'a str)>>,
+}
+
+/// What the wiring rules need to know about a stage. `None` means "not
+/// known here"; the rule that needs it is skipped.
+pub(crate) struct StageView<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) inputs: Option<Vec<InputView<'a>>>,
+    /// The findings the stage's gate declares it resolves, with their kinds.
+    pub(crate) findings: Option<Vec<(&'a str, &'a str)>>,
+    pub(crate) on_fail: Option<&'a str>,
+    pub(crate) has_when: bool,
+}
+
+/// The first wiring mistake in `stages`: the index of the stage that states
+/// it, and the message to report.
+pub(crate) fn wiring_problem(workflow: &str, stages: &[StageView]) -> Option<(usize, String)> {
+    for (index, stage) in stages.iter().enumerate() {
+        let earlier = &stages[..index];
+        for input in stage.inputs.iter().flatten() {
+            let Some(producer) = earlier.iter().find(|candidate| candidate.name == input.stage)
+            else {
+                return Some((index, format!(
+                    "workflow `{workflow}` stage `{}` input `{}` must name an earlier stage in the same workflow",
+                    stage.name, input.stage
+                )));
+            };
+            let (Some(fields), Some(declared)) = (&input.fields, &producer.findings) else {
+                continue;
+            };
+            for (field, kind) in fields {
+                let Some((_, declared_kind)) = declared.iter().find(|(name, _)| name == field)
+                else {
+                    return Some((index, format!(
+                        "workflow `{workflow}` stage `{}` input `{}.{field}` is not declared by the producer's resolved decision contract",
+                        stage.name, input.stage
+                    )));
+                };
+                if declared_kind != kind {
+                    return Some((index, format!(
+                        "workflow `{workflow}` stage `{}` input `{}.{field}` expects kind `{kind}`, but the producer declares `{declared_kind}`",
+                        stage.name, input.stage
+                    )));
+                }
+            }
+        }
+        if earlier.iter().any(|candidate| candidate.name == stage.name) {
+            return Some((index, format!(
+                "workflow `{workflow}` has duplicate stage `{}`",
+                stage.name
+            )));
+        }
+    }
+    edge_problem(workflow, stages)
+}
+
+/// `on_fail` must name an earlier stage of the same workflow, and that
+/// stage must not have a condition: a skipped stage could not act on the
+/// failure it was sent.
+pub(crate) fn edge_problem(workflow: &str, stages: &[StageView]) -> Option<(usize, String)> {
+    for (index, stage) in stages.iter().enumerate() {
+        let Some(target) = stage.on_fail else {
+            continue;
+        };
+        let earlier = &stages[..index];
+        let Some(target_stage) = earlier.iter().find(|candidate| candidate.name == target) else {
+            let why = if target == stage.name {
+                "a stage cannot go back to itself; use max_attempts or max_actions to retry in place".to_string()
+            } else if stages.iter().any(|candidate| candidate.name == target) {
+                format!("`{target}` comes later")
+            } else {
+                format!("no stage is named `{target}`")
+            };
+            let listed = if earlier.is_empty() {
+                "it is the first stage, so there is nothing to go back to".to_string()
+            } else {
+                format!(
+                    "earlier stages: {}",
+                    earlier
+                        .iter()
+                        .map(|candidate| candidate.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return Some((index, format!(
+                "workflow `{workflow}` stage `{}` on_fail=\"{target}\" must name an earlier stage in the same workflow: {why}; {listed}",
+                stage.name
+            )));
+        };
+        if target_stage.has_when {
+            return Some((index, format!(
+                "workflow `{workflow}` stage `{}` on_fail=\"{target}\": stage `{target}` has when=, so it could be skipped and never act on the failure; go back to a stage without a condition",
+                stage.name
+            )));
+        }
+    }
+    None
+}
+
+/// Reject, before any statement runs, a workflow whose source states a
+/// wiring mistake.
+pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
+    let stages = declared_stages(&program.statements);
+    let located = |message: String, offset: Option<u32>| {
+        locate_in(at_statement(wiring_error(message), offset), &program.origin)
+    };
+    for (offset, statement) in program.statements.located() {
+        if let Stmt::FunctionDef(function) = statement {
+            if let Some(problem) = bound_problem(function) {
+                return Err(located(problem, offset));
+            }
+        }
+    }
+    let mut problem = None;
+    for_each_workflow(&program.statements, &stages, &mut |name, views, functions| {
+        if problem.is_none() {
+            problem = wiring_problem(name, views)
+                .map(|(stage, message)| (message, functions[stage].to_string()));
+        }
+    });
+    let Some((message, function)) = problem else {
+        return Ok(());
+    };
+    // Point at the stage that states the mistake: its `stage` header in a
+    // workflow block, or its `@stage` function.
+    let offset = program
+        .statements
+        .located()
+        .find(|(_, statement)| matches!(statement, Stmt::FunctionDef(def) if def.name == function))
+        .and_then(|(offset, _)| offset);
+    Err(located(message, offset))
+}
+
+/// Before-run warnings: wiring that runs but may not do what was meant.
+pub(crate) fn warnings(statements: &Block) -> Vec<String> {
+    let stages = declared_stages(statements);
+    let mut found = Vec::new();
+    for_each_workflow(statements, &stages, &mut |name, views, _| {
+        for stage in views {
+            for input in stage.inputs.iter().flatten() {
+                let conditional = views
+                    .iter()
+                    .any(|candidate| candidate.name == input.stage && candidate.has_when);
+                if conditional {
+                    found.push(format!(
+                        "workflow `{name}`: stage `{}` takes input from `{}`, which has when= and may be skipped; `step.stage_outputs` then has no `{}` entry. Handle the missing entry in the stage, or remove the condition",
+                        stage.name, input.stage, input.stage
+                    ));
+                }
+            }
+        }
+    });
+    found
+}
+
+/// `max_returns` without `on_fail`, or a literal outside its range.
+fn bound_problem(function: &FunctionDef) -> Option<String> {
+    let stage = function.stage.as_ref()?;
+    let max_returns = stage.max_returns.as_ref()?;
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name,
+        _ => &function.name,
+    };
+    if matches!(stage.on_fail, None | Some(Expr::None)) {
+        return Some(format!(
+            "stage `{name}` max_returns needs on_fail=: it bounds how many times the stage may send the workflow back to the on_fail stage"
+        ));
+    }
+    match max_returns {
+        Expr::Int(text)
+            if !text
+                .parse::<u32>()
+                .is_ok_and(|value| (1..=MAX_WORKFLOW_RETURNS).contains(&value)) =>
+        {
+            Some(format!(
+                "stage `{name}` max_returns must be between 1 and {MAX_WORKFLOW_RETURNS}"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// What a top-level `@stage` function states as literals.
+struct DeclaredStage<'a> {
+    name: &'a str,
+    inputs: Option<Vec<(&'a str, Option<Vec<(&'a str, &'a str)>>)>>,
+    findings: Option<Vec<(&'a str, &'a str)>>,
+    on_fail: Option<&'a str>,
+    has_when: bool,
+}
+
+/// Top-level `@stage` functions by function name. A function whose name is
+/// also assigned at the top level, or whose stage name is computed, is left
+/// out: the source does not say which stage the name holds.
+fn declared_stages(statements: &Block) -> HashMap<&str, DeclaredStage<'_>> {
+    let mut assigned = HashSet::new();
+    assigned_names(statements, &mut assigned);
+    let mut stages = HashMap::new();
+    for statement in statements.iter() {
+        let Stmt::FunctionDef(function) = statement else {
+            continue;
+        };
+        let Some(stage) = &function.stage else {
+            continue;
+        };
+        if assigned.contains(function.name.as_str()) {
+            continue;
+        }
+        let name = match &stage.name {
+            None => function.name.as_str(),
+            Some(Expr::String(name)) => name.as_str(),
+            Some(_) => continue,
+        };
+        let mut findings = Vec::new();
+        let findings = declared_findings(&stage.evidence, &mut findings).then_some(findings);
+        stages.insert(
+            function.name.as_str(),
+            DeclaredStage {
+                name,
+                inputs: declared_inputs(stage.inputs.as_ref()),
+                findings,
+                on_fail: match &stage.on_fail {
+                    Some(Expr::String(target)) => Some(target.as_str()),
+                    _ => None,
+                },
+                has_when: !matches!(stage.when, None | Some(Expr::None)),
+            },
+        );
+    }
+    stages
+}
+
+fn assigned_names<'a>(statements: &'a [Stmt], names: &mut HashSet<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::Assign { target, .. } | Stmt::AugAssign { target, .. } => {
+                target_names(target, names)
+            }
+            Stmt::For { targets, body, .. } => {
+                names.extend(targets.iter().map(String::as_str));
+                assigned_names(body, names);
+            }
+            Stmt::While { body, .. } => assigned_names(body, names),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                assigned_names(then_branch, names);
+                assigned_names(else_branch, names);
+            }
+            Stmt::With { target, body, .. } => {
+                names.extend(target.as_deref());
+                assigned_names(body, names);
+            }
+            Stmt::Try { body, handlers } => {
+                assigned_names(body, names);
+                for handler in handlers {
+                    names.extend(handler.name.as_deref());
+                    assigned_names(&handler.body, names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn target_names<'a>(target: &'a AssignTarget, names: &mut HashSet<&'a str>) {
+    match target {
+        AssignTarget::Name(name) => {
+            names.insert(name);
+        }
+        AssignTarget::Tuple(targets) => names.extend(targets.iter().map(String::as_str)),
+        AssignTarget::Unpack(targets) => {
+            for target in targets {
+                target_names(target, names);
+            }
+        }
+        AssignTarget::Subscript { .. } | AssignTarget::Attribute { .. } | AssignTarget::Expr(_) => {}
+    }
+}
+
+/// `inputs=["a", "b"]` or `inputs={"a": {"field": "kind"}}`, when literal.
+fn declared_inputs(inputs: Option<&Expr>) -> Option<Vec<(&str, Option<Vec<(&str, &str)>>)>> {
+    match inputs {
+        None => Some(Vec::new()),
+        Some(Expr::List(items)) => items
+            .iter()
+            .map(|item| match item {
+                Expr::String(stage) => Some((stage.as_str(), None)),
+                _ => None,
+            })
+            .collect(),
+        Some(Expr::Record(stages)) => stages
+            .iter()
+            .map(|(stage, fields)| {
+                let Expr::Record(fields) = fields else {
+                    return None;
+                };
+                let fields = fields
+                    .iter()
+                    .map(|(field, kind)| match kind {
+                        Expr::String(kind) => Some((field.as_str(), kind.as_str())),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((stage.as_str(), Some(fields)))
+            })
+            .collect(),
+        Some(_) => None,
+    }
+}
+
+/// The findings a gate declares with `decision_recorded(resolved=...)`.
+/// Returns false when the gate is not one of the typed evidence calls, or
+/// states its findings as something other than literals.
+fn declared_findings<'a>(evidence: &'a Expr, findings: &mut Vec<(&'a str, &'a str)>) -> bool {
+    let Expr::Call(call) = evidence else {
+        return false;
+    };
+    match call.name.as_str() {
+        "all_evidence" => call
+            .positional
+            .iter()
+            .all(|source| declared_findings(source, findings)),
+        "file_nonempty" | "artifact" | "file_valid" | "command_succeeded" | "stdout_nonempty" => {
+            true
+        }
+        "decision_recorded" => {
+            let Some((_, resolved)) = call.named.iter().find(|(name, _)| name == "resolved")
+            else {
+                return true;
+            };
+            match resolved {
+                Expr::List(names) => names.iter().all(|name| match name {
+                    Expr::String(name) => {
+                        findings.push((name, "text"));
+                        true
+                    }
+                    _ => false,
+                }),
+                Expr::Record(specs) => specs.iter().all(|(name, spec)| match spec {
+                    Expr::String(_) => {
+                        findings.push((name, "text"));
+                        true
+                    }
+                    Expr::Record(fields) => {
+                        match fields.iter().find(|(key, _)| key == "kind") {
+                            None => findings.push((name, "text")),
+                            Some((_, Expr::String(kind))) => findings.push((name, kind)),
+                            Some(_) => return false,
+                        }
+                        true
+                    }
+                    _ => false,
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Call `visit` with each top-level `workflow("name", a, b, ...)` whose
+/// stages are all declared `@stage` functions: its name, the stages in
+/// order, and the function that declares each.
+fn for_each_workflow<'a>(
+    statements: &'a Block,
+    stages: &HashMap<&'a str, DeclaredStage<'a>>,
+    visit: &mut dyn FnMut(&str, &[StageView], &[&str]),
+) {
+    for statement in statements.iter() {
+        match statement {
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                for_each_workflow(body, stages, visit)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                for_each_workflow(then_branch, stages, visit);
+                for_each_workflow(else_branch, stages, visit);
+            }
+            Stmt::Try { body, handlers } => {
+                for_each_workflow(body, stages, visit);
+                for handler in handlers {
+                    for_each_workflow(&handler.body, stages, visit);
+                }
+            }
+            _ => {}
+        }
+        let mut on_call = |call: &Call| {
+            let Some(Expr::String(name)) = call.positional.first() else {
+                return;
+            };
+            if call.name != "workflow" || !call.named.is_empty() || call.positional.len() < 2 {
+                return;
+            }
+            let mut views = Vec::with_capacity(call.positional.len() - 1);
+            let mut functions = Vec::with_capacity(call.positional.len() - 1);
+            for argument in &call.positional[1..] {
+                let Expr::Name(function) = argument else {
+                    return;
+                };
+                let Some(stage) = stages.get(function.as_str()) else {
+                    return;
+                };
+                functions.push(function.as_str());
+                views.push(StageView {
+                    name: stage.name,
+                    inputs: stage.inputs.as_ref().map(|inputs| {
+                        inputs
+                            .iter()
+                            .map(|(stage, fields)| InputView {
+                                stage,
+                                fields: fields.clone(),
+                            })
+                            .collect()
+                    }),
+                    findings: stage.findings.clone(),
+                    on_fail: stage.on_fail,
+                    has_when: stage.has_when,
+                });
+            }
+            visit(name, &views, &functions);
+        };
+        statement_exprs(statement, &mut |expr| workflow_calls(expr, &mut on_call));
+    }
+}
+
+fn statement_exprs<'a>(statement: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
+    match statement {
+        Stmt::Assign { value, .. } | Stmt::AugAssign { value, .. } => visit(value),
+        Stmt::For { iter, .. } => visit(iter),
+        Stmt::While { condition, .. } | Stmt::If { condition, .. } => visit(condition),
+        Stmt::With { context, .. } => visit(context),
+        Stmt::Raise(Some(value)) | Stmt::Return(Some(value)) | Stmt::Expr(value) => visit(value),
+        _ => {}
+    }
+}
+
+fn workflow_calls<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Call)) {
+    if let Expr::Call(call) = expr {
+        if call.name == "workflow" {
+            visit(call);
+        }
+    }
+    for_each_child(expr, &mut |child, _| workflow_calls(child, visit));
+}
+
+fn wiring_error(detail: String) -> ShellError {
+    ShellError::Generic(
+        GenericError::new_internal("Stone admission error", detail)
+            .with_code("stone_admission_error")
+            .with_help("Correct the source before evaluating it; no Stone statement was run."),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warnings;
+    use crate::stone_admission::validate_program;
+    use crate::stone_ast::lower_source;
+
+    fn stage(name: &str, fields: &str, gate: &str) -> String {
+        format!("    stage {name}(goal=\"{name}\"{fields}):\n        ensure {gate}\n\n")
+    }
+
+    fn rejected(source: &str) -> String {
+        let program = lower_source(source).expect("lower");
+        // Debug output escapes the quotes in the message.
+        format!("{:?}", validate_program(&program, &[]).expect_err(source)).replace("\\\"", "\"")
+    }
+
+    const FINDINGS: &str =
+        "decision_recorded(resolved={\"target\": {\"kind\": \"path\", \"question\": \"Which file?\"}})";
+
+    #[test]
+    fn wiring_mistakes_in_a_workflow_block_are_rejected_before_the_run() {
+        let file = "file_nonempty(\"out.txt\")";
+        for (stages, expected) in [
+            (
+                stage("fix", ", inputs=[\"locate\"]", file) + &stage("locate", "", file),
+                "stage `fix` input `locate` must name an earlier stage",
+            ),
+            (
+                stage("locate", "", FINDINGS)
+                    + &stage("fix", ", inputs={\"locate\": {\"test\": \"command\"}}", file),
+                "input `locate.test` is not declared by the producer's resolved decision contract",
+            ),
+            (
+                stage("locate", "", FINDINGS)
+                    + &stage("fix", ", inputs={\"locate\": {\"target\": \"command\"}}", file),
+                "input `locate.target` expects kind `command`, but the producer declares `path`",
+            ),
+            (
+                stage("fix", "", file) + &stage("verify", ", on_fail=\"repair\"", file),
+                "on_fail=\"repair\" must name an earlier stage in the same workflow: no stage is named `repair`; earlier stages: fix",
+            ),
+            (
+                stage("fix", ", on_fail=\"verify\"", file) + &stage("verify", "", file),
+                "`verify` comes later; it is the first stage",
+            ),
+            (
+                stage("fix", ", when=cond", file) + &stage("verify", ", on_fail=\"fix\"", file),
+                "stage `fix` has when=, so it could be skipped",
+            ),
+            (
+                stage("fix", ", max_returns=2", file),
+                "stage `fix` max_returns needs on_fail=",
+            ),
+            (
+                stage("fix", "", file) + &stage("verify", ", on_fail=\"fix\", max_returns=9", file),
+                "stage `verify` max_returns must be between 1 and 8",
+            ),
+        ] {
+            // The first statement would fail if anything ran.
+            let source = format!(
+                "def cond(step):\n    return True\n\nfail(\"ran\")\n\nworkflow task:\n{stages}run task\n"
+            );
+            let detail = rejected(&source);
+            assert!(detail.contains("stone_admission_error"), "{detail}");
+            assert!(detail.contains(expected), "{expected}: {detail}");
+            // It points at a `stage` header as written, not generated code.
+            assert!(detail.contains("\"code\":\"stage "), "{detail}");
+        }
+    }
+
+    #[test]
+    fn stage_functions_passed_to_workflow_are_checked_the_same_way() {
+        let detail = rejected(
+            "@stage(evidence=file_nonempty(\"a.txt\"))\ndef fix(step):\n    return {\"ok\": True}\n\n@stage(evidence=file_nonempty(\"b.txt\"), on_fail=\"repair\")\ndef verify(step):\n    return {\"ok\": True}\n\nreport = workflow_run(workflow(\"task\", fix, verify))\n",
+        );
+        assert!(detail.contains("on_fail=\"repair\" must name an earlier stage"), "{detail}");
+        // The error points at the stage that states the mistake.
+        assert!(detail.contains("\"line\":5"), "{detail}");
+    }
+
+    #[test]
+    fn wiring_the_source_does_not_state_is_left_to_the_run() {
+        for source in [
+            // Correct wiring, with every new field.
+            format!(
+                "def cond(step):\n    return True\n\nworkflow task:\n{}{}{}run task\n",
+                stage("locate", "", FINDINGS),
+                stage("fix", ", inputs={\"locate\": {\"target\": \"path\"}}, when=cond", "file_nonempty(\"a.txt\")"),
+                stage("verify", ", inputs=[\"locate\"], on_fail=\"locate\", max_returns=3", "file_nonempty(\"b.txt\")"),
+            ),
+            // Computed inputs, a computed way back, and an evidence function.
+            "names = [\"missing\"]\ntarget = \"missing\"\n\ndef gate(step):\n    return workflow_evidence(True, \"ok\", [\"ref\"])\n\n@stage(evidence=gate, inputs=names, on_fail=target)\ndef fix(step):\n    return {\"ok\": True}\n\nplan = workflow(\"task\", fix)\n".to_string(),
+            // A stage name that is reassigned is not known to be that stage.
+            "@stage(evidence=file_nonempty(\"a.txt\"), on_fail=\"missing\")\ndef fix(step):\n    return {\"ok\": True}\n\nfix = workflow_stage(\"fix\", evidence=file_nonempty(\"a.txt\"), action=lambda step: {\"ok\": True})\nplan = workflow(\"task\", fix)\n".to_string(),
+        ] {
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        }
+    }
+
+    #[test]
+    fn input_from_a_conditional_stage_is_a_warning() {
+        let file = "file_nonempty(\"out.txt\")";
+        let source = format!(
+            "def cond(step):\n    return True\n\nworkflow task:\n{}{}{}run task\n",
+            stage("repro", ", when=cond", file),
+            stage("fix", ", inputs=[\"repro\"]", file),
+            stage("verify", ", inputs=[\"fix\"]", file),
+        );
+        let program = lower_source(&source).expect("lower");
+        validate_program(&program, &[]).expect("admitted");
+        let found = warnings(&program.statements);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("stage `fix` takes input from `repro`, which has when="),
+            "{found:?}"
+        );
+    }
+}
