@@ -976,10 +976,10 @@ fn expand_workflow_block_syntax(
                     )
                 };
                 output.push(decorator, header_start);
-                output.push(format!("def {stage_binding}(__stone_step):"), header_start);
+                output.push(format!("def {stage_binding}(step):"), header_start);
                 if has_agent_loop {
                     output.push(
-                        "    return agent_loop(__stone_step)".to_string(),
+                        "    return agent_loop(step)".to_string(),
                         header_start,
                     );
                 } else {
@@ -4226,7 +4226,7 @@ run task
             function.body.as_slice(),
             [Stmt::Return(Some(Expr::Call(call)))]
                 if call.name == "agent_loop"
-                    && matches!(call.positional.as_slice(), [Expr::Name(name)] if name == "__stone_step")
+                    && matches!(call.positional.as_slice(), [Expr::Name(name)] if name == "step")
         ));
     }
 

@@ -26642,7 +26642,7 @@ workflow fix_issue:
         ensure file_nonempty("located.txt")
 
     stage fix(goal="edit the code", inputs=["locate"]):
-        why = "first" if __stone_step.returned is None else __stone_step.returned.failed_stage + " round " + str(__stone_step.returned.round)
+        why = "first" if step.returned is None else step.returned.failed_stage + " round " + str(step.returned.round)
         log.append("fix: " + why)
         run(["sh", "-c", "printf x >> fix.txt"])
         ensure file_nonempty("fix.txt")
@@ -26789,7 +26789,7 @@ workflow task:
         ensure file_nonempty("repro.txt")
 
     stage build(goal="build", inputs=["repro"], when=always):
-        seen.append(sorted(__stone_step.stage_outputs.keys()))
+        seen.append(sorted(step.stage_outputs.keys()))
         run(["sh", "-c", "printf b > build.txt"])
         ensure file_nonempty("build.txt")
 

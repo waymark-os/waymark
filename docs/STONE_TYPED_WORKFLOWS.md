@@ -124,6 +124,13 @@ A workflow is an ordered list of stages. Two stage fields let it depart
 from running each stage once, in order. Both lower to the same stage value
 and the same runner; there is no separate graph type.
 
+Inside a `stage` block's body, `step` is the stage context, the same record
+an `@stage` function receives as its argument: `step.stage_outputs`,
+`step.returned`, `step.attempt`, and so on. A body that ends with
+`return run([...])` hands that command's result to the stage's evidence, so
+`ensure command_succeeded([...])` can see it; a body that falls off the end
+reports a plain successful action.
+
 ```stone
 def needs_repro(step):
     return step.stage_outputs["locate"].findings["has_test"].value == "no"
