@@ -1650,15 +1650,64 @@ it compilable later.
 - A help example written for this feature went back to a stage that had
   `when=`; the new check rejected it before it ran.
 
-**Left to do.**
+**Trials (2026-11-14).** Both used the local Qwen-flash model, at no cost.
 
-1. Writer trial with the local Qwen (free): give the writer the stage doc
-   and count how many workflows use stages, how many first drafts pass,
-   and which check rejects the rest.
-2. Smoke test of the stage runner on the SWE tasks. It has only been
-   driven on the Doom task so far.
+*Smoke test of the stage runner under the Gateway.* A hand-written
+four-stage workflow (locate, repro, fix, check with `on_fail="fix"`,
+`max_returns=3`, and a `when=` on the check) ran on four SWE-bench tasks.
 
-These two decide whether a larger SWE run is worth its cost.
+- The first run died at its first stage: a file gate on a file that did
+  not exist yet raised instead of reporting "not satisfied", because the
+  Gateway names a missing path `workspace_path_not_found` and the optional
+  stat only recognised `not_found`. Fixed; the stage runner had never run
+  under the Gateway with a file gate before.
+- After the fix: two tasks completed without going back (one resolved, one
+  not), and two went back three times and ended failed at the check, as
+  the bound says. Going back works under the Gateway.
+
+*Writer trial.* Qwen-flash wrote ten SWE workflows from the language doc
+plus a two-page stage guide, with up to five repair rounds.
+
+- All ten used a `workflow` block, `inputs=`, and `on_fail=`; seven used
+  `when=`. One first draft passed the before-run checks; nine passed in
+  the end.
+- No draft was rejected by a wiring rule (`inputs`, `on_fail`, `when`,
+  `max_returns`). The one wiring warning that fired was right.
+- Twelve of the 22 rejections were an `ensure` written as if it were an
+  assertion: inside an `if` before an early `return`, or inside a helper
+  function. Four more named a stage-body variable in the gate
+  (`ensure command_succeeded(cmd)`). The rest were Python habits
+  (`import os`, a swallowing `except`, `hasattr`). The three messages for
+  the first two groups were rewritten afterwards: they now give the line,
+  name every misplaced gate at once, and say what a gate is.
+- Run on one task, eight of the nine passing workflows died at run time
+  and one resolved the task. Seven died on the first pass, of things the
+  before-run check does not see: a type used as a value
+  (`output={"path": str}`), subscripting a record (`match["path"]`), a wrong call to `replace`, a
+  gate naming a value that is only filled in at run time, `open()` for
+  writing under the Gateway. One went back once and then read a field the
+  failed stage's outcome did not have.
+- Read by hand, two of the nine had a "the tests pass" gate that works as
+  written. The others either always hold (the body writes the gate file on
+  every path), never hold (a `run` that is not returned, or a command
+  computed again when the stage is declared), or stop the program (a
+  `raise`).
+
+**What the trials say.**
+
+- The edges and the wiring check work, and a weak writer uses them without
+  wiring mistakes. The wiring check is a cheap safety net here, as the
+  name and type checks were (section 5.9).
+- The gate is the weak point. A gate is fixed when the stage is declared,
+  so "the tests I chose while running pass" has no direct form; writers
+  reach for `ensure command_succeeded(cmd)` and, when that is rejected,
+  fall back to a gate that checks nothing. A gate written as a function
+  (`ensure tests_passed`) expresses it today but takes three things to get
+  right. A smaller form, not built: `ensure command_succeeded()` with no
+  command, meaning "the command this stage's body returned exited with 0".
+- A larger SWE run of model-written staged workflows is not worth its
+  cost yet: it would measure Qwen's Python habits and broken gates, not
+  the edges.
 
 ## 6. Realistic Examples
 

@@ -803,6 +803,11 @@ impl<'a> Checker<'a> {
             return Ok(());
         }
         let hint = match self.facts.locals_of.get(name) {
+            // The generated function of a `stage` block: the writer never
+            // saw its name, and the usual place this goes wrong is a gate.
+            Some(function) if function.starts_with("__stone_workflow_") => format!(
+                "`{name}` is a variable of a stage's body. A stage body's variables are not visible outside it, and the stage's own `ensure` line and header cannot use them either: a gate is fixed when the stage is declared, before its body runs, so it can only name values that exist by then. To share a value between stages keep it in a top-level dict"
+            ),
             Some(function) => format!(
                 "`{name}` is a variable of `{function}()`, and a function's variables are not visible outside it: return it from `{function}()` and pass it to the code that needs it"
             ),
@@ -1235,6 +1240,12 @@ mod tests {
             (
                 "def explore():\n    found = [1]\n    return 1\ndef fix():\n    return found\n",
                 "`found` is a variable of `explore()`",
+            ),
+            // A stage body's variable named in the stage's own gate: the
+            // message speaks of the stage, not of the generated function.
+            (
+                "workflow task:\n    stage verify(goal=\"v\"):\n        cmd = [\"true\"]\n        return run(cmd)\n        ensure command_succeeded(cmd)\n",
+                "`cmd` is a variable of a stage's body",
             ),
             ("d[\"k\"] = 1", "unknown name `d`"),
             ("f = lambda x: x + y", "unknown name `y`"),

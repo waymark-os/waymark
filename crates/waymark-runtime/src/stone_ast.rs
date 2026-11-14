@@ -827,7 +827,14 @@ fn lower_source_as(source: &str, resolve: bool, file: &str) -> Result<Program, S
                 .with_code("stone_parse_error"),
             location_frame(&source_file, offset),
         );
-        if source
+        let at = (offset as usize).min(expanded.len());
+        let line_start = expanded[..at].rfind('\n').map_or(0, |index| index + 1);
+        let failing_line = expanded[line_start..].lines().next().unwrap_or("");
+        if failing_line.trim_start().starts_with("ensure ") {
+            error = error.with_help(
+                "`ensure` only works directly inside a `stage` block of a `workflow`: it is that stage's gate, which the runner checks after the stage body has finished. It is not a statement, so it cannot be written in a function. Move it into the stage block, at the stage body's indentation.",
+            );
+        } else if source
             .lines()
             .any(|line| line.trim_start().starts_with("//"))
         {
@@ -876,6 +883,8 @@ fn expand_workflow_block_syntax(
         written: Vec::with_capacity(lines.len()),
     };
     let mut workflows = Vec::new();
+    // Written line numbers of `ensure` lines nested inside a statement.
+    let mut misplaced = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -954,11 +963,30 @@ fn expand_workflow_block_syntax(
                     }
                     index += 1;
                 }
-                let (actions, contracts, has_agent_loop) =
-                    parse_stage_body(&name, &stage_name, &lines[body_start..index])?;
+                let misplaced_before = misplaced.len();
+                let (actions, contracts, has_agent_loop) = parse_stage_body(
+                    &name,
+                    &stage_name,
+                    &lines[body_start..index],
+                    body_start,
+                    &mut misplaced,
+                )?;
+                if misplaced.len() > misplaced_before {
+                    // Reported once for the whole program, below.
+                    continue;
+                }
                 if contracts.is_empty() {
+                    let elsewhere = if lines.iter().any(|line| {
+                        leading_spaces(line).is_ok_and(|indent| indent != 8)
+                            && line.trim_start().starts_with("ensure ")
+                    }) {
+                        " An `ensure` inside a function the stage calls does not count: it only works written in the stage block itself."
+                    } else {
+                        ""
+                    };
                     return Err(workflow_syntax_error(format!(
-                        "workflow `{name}` stage `{stage_name}` requires at least one direct `ensure <typed evidence>` contract"
+                        "workflow `{name}` stage `{stage_name}` (line {}) has no `ensure` line. Every stage needs a gate, written in the stage block at the stage body's indentation (eight spaces), for example `ensure file_nonempty(path)`.{elsewhere}",
+                        header_start + 1
                     )));
                 }
 
@@ -1031,6 +1059,24 @@ fn expand_workflow_block_syntax(
         index += 1;
     }
 
+    if let Some(first) = misplaced.first() {
+        let others = match &misplaced[1..] {
+            [] => String::new(),
+            rest => format!(
+                " The same holds for line{} {}.",
+                if rest.len() == 1 { "" } else { "s" },
+                rest.iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        return Err(workflow_syntax_error(format!(
+            "line {first}: `{}` is inside an `if`, a loop, a `try`, or another nested block.{others} An `ensure` line is the stage's gate, not a statement: the runner checks it after the stage body has finished, whichever path the body took. Write each gate once, at the stage body's own indentation (eight spaces), and have every path through the body produce what the gate checks, for example by writing the gate's file before an early `return`.",
+            lines[first - 1].trim()
+        )));
+    }
+
     let mut expanded = output.lines.join("\n");
     if source.ends_with('\n') {
         expanded.push('\n');
@@ -1094,10 +1140,15 @@ fn parse_stage_header(header: &str) -> Result<(String, String), ShellError> {
     Ok((name.to_string(), arguments.to_string()))
 }
 
+/// Split a stage block's body into its action lines and its `ensure` gates.
+/// `first_line` is the index of `lines[0]` in the program; an `ensure`
+/// nested inside a statement is noted in `misplaced` by its line number.
 fn parse_stage_body(
     workflow: &str,
     stage: &str,
     lines: &[&str],
+    first_line: usize,
+    misplaced: &mut Vec<usize>,
 ) -> Result<(Vec<(String, usize)>, Vec<String>, bool), ShellError> {
     let mut actions = Vec::new();
     let mut contracts = Vec::new();
@@ -1120,9 +1171,9 @@ fn parse_stage_body(
         let trimmed = line.trim_start();
         if trimmed.starts_with("ensure ") {
             if indent != 8 {
-                return Err(workflow_syntax_error(format!(
-                    "workflow `{workflow}` stage `{stage}` contracts must use direct stage indentation"
-                )));
+                misplaced.push(first_line + index + 1);
+                index += 1;
+                continue;
             }
             let contract = trimmed
                 .strip_prefix("ensure ")
@@ -4261,7 +4312,7 @@ run task
 "#,
         )
         .expect_err("missing ensure");
-        assert!(format!("{missing:?}").contains("requires at least one direct `ensure"));
+        assert!(format!("{missing:?}").contains("stage `build` (line 2) has no `ensure` line"));
 
         let nested = lower_source(
             r#"workflow task:
@@ -4271,7 +4322,56 @@ run task
 "#,
         )
         .expect_err("nested ensure");
-        assert!(format!("{nested:?}").contains("direct stage indentation"));
+        let nested = format!("{nested:?}").replace("\\\"", "\"");
+        assert!(
+            nested.contains("line 4: `ensure file_nonempty(\"artifact.txt\")` is inside an `if`"),
+            "{nested}"
+        );
+
+        // Every misplaced gate is named at once, across stages, so one
+        // correction round can fix them all.
+        let several = lower_source(
+            r#"workflow task:
+    stage build(goal="build"):
+        if True:
+            ensure file_nonempty("a.txt")
+            return
+        ensure file_nonempty("a.txt")
+
+    stage check(goal="check"):
+        try:
+            pass
+        except OSError as error:
+            ensure file_nonempty("b.txt")
+"#,
+        )
+        .expect_err("nested ensures");
+        let several = format!("{several:?}");
+        assert!(several.contains("line 4: `ensure"), "{several}");
+        assert!(several.contains("The same holds for line 12."), "{several}");
+
+        // A gate written in a helper function is not a gate.
+        let helper = lower_source(
+            r#"def build_body(step):
+    write_text("a.txt", "x")
+    ensure file_nonempty("a.txt")
+
+workflow task:
+    stage build(goal="build"):
+        build_body(step)
+"#,
+        )
+        .expect_err("ensure in a helper");
+        assert!(
+            format!("{helper:?}").contains("inside a function the stage calls does not count"),
+            "{helper:?}"
+        );
+        let stray = lower_source("def f(step):\n    ensure file_nonempty(\"a.txt\")\n")
+            .expect_err("ensure outside a workflow");
+        assert!(
+            format!("{stray:?}").contains("only works directly inside a `stage` block"),
+            "{stray:?}"
+        );
     }
 
     #[test]

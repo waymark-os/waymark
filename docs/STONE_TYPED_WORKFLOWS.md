@@ -131,6 +131,34 @@ an `@stage` function receives as its argument: `step.stage_outputs`,
 `ensure command_succeeded([...])` can see it; a body that falls off the end
 reports a plain successful action.
 
+An `ensure` line is the stage's gate, not a statement in the body. It is
+written once, at the stage body's indentation, and its expression is
+evaluated when the stage is declared, before the body runs. So it cannot
+sit inside an `if` or a function, and it cannot name the body's variables
+or a value the body fills in later: `ensure command_succeeded(cmd)` only
+works when `cmd` is already final at the top level. Two consequences:
+
+- A gate that the body satisfies on every path checks nothing. A stage that
+  writes its gate file whether or not its tests passed is always reported
+  complete and never goes back.
+- When what must hold is only known while the stage runs (the tests it
+  chose, say), write the gate as a function. It is called before the body,
+  so it has to answer for "not run yet" as well as after it:
+
+```stone
+state = {"tests": None}
+
+def tests_passed(step):
+    if state["tests"] is None:
+        return workflow_evidence(False, "the tests have not run yet")
+    return workflow_evidence(state["tests"], "the chosen tests", ["exit_code:" + str(state["tests"].exit_code)])
+
+workflow check_fix:
+    stage verify(goal="the chosen tests pass"):
+        state["tests"] = run(["python", "-m", "pytest", "-q", "tests/test_x.py"])
+        ensure tests_passed
+```
+
 ```stone
 def needs_repro(step):
     return step.stage_outputs["locate"].findings["has_test"].value == "no"
