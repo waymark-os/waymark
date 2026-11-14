@@ -1502,7 +1502,7 @@ pub(crate) fn stat_optional_record(path: &Path, span: Span) -> Result<Option<Val
     let entry = with_runtime_client(&config, |client| {
         match client.workspace_tx_stat(&config.tx, rel) {
             Ok(entry) => Ok(Some(entry)),
-            Err(GatewayClientError::Rpc { kind, .. }) if kind == "not_found" => Ok(None),
+            Err(GatewayClientError::Rpc { kind, .. }) if is_missing_path_kind(&kind) => Ok(None),
             Err(error) => Err(stone_error("gateway rpc", error.to_string())),
         }
     })?;
@@ -2631,6 +2631,13 @@ pub(crate) fn with_file_client<T>(
     })
 }
 
+/// Whether a Gateway error kind says the path itself is absent. The Gateway
+/// sends `workspace_path_not_found` for a missing workspace path; a missing
+/// transaction or run has its own kind and stays an error.
+fn is_missing_path_kind(kind: &str) -> bool {
+    kind == "not_found" || kind == "workspace_path_not_found"
+}
+
 /// The Python error type for a Gateway file error. The OS error number
 /// decides when the Gateway sends one; otherwise the error kind does, which
 /// may carry a layer prefix (`workspace_path_not_found`).
@@ -2999,6 +3006,16 @@ mod tests {
         let fields = host_error_fields(&error);
         assert_eq!(fields["retryable"], false);
         assert_eq!(fields["attempts"], 1);
+    }
+
+    #[test]
+    fn a_missing_workspace_path_is_absent_for_an_optional_stat() {
+        // A file gate asks whether a file is there yet; the Gateway's answer
+        // for a missing path must read as "no", not as a failed probe.
+        assert!(is_missing_path_kind("workspace_path_not_found"));
+        assert!(is_missing_path_kind("not_found"));
+        assert!(!is_missing_path_kind("transaction_not_found"));
+        assert!(!is_missing_path_kind("io_error"));
     }
 
     #[test]
