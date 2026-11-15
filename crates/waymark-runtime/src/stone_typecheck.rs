@@ -17,6 +17,10 @@
 //!    twice, or a required one missing.
 //! 4. **Argument type.** An argument whose type is visible, passed to a
 //!    parameter or field annotated with a type that does not accept it.
+//! 5. **Type used as a value.** A type name (`str`, `list`, ...) read where
+//!    a value is expected, as in `{"path": str}` or `type(x) == str`, and a
+//!    dict given as `output=` of `.ask()`. The runtime has no value for a
+//!    type name.
 //!
 //! The pass matches names and declared types and infers nothing else. A
 //! value's type is visible only when it is:
@@ -71,6 +75,43 @@ fn is_ambient_name(name: &str) -> bool {
         || is_host_only_error_type(name)
         || rejected_error_type_message(name).is_some()
         || HOST_RECORD_TYPES.contains(&name)
+}
+
+/// Names of types. One of these is readable only where a type is expected
+/// (see [`Checker::check_type_position`]); the runtime has no value for it,
+/// so anywhere else the line would stop the program.
+const TYPE_NAMES: &[&str] = &[
+    "str", "int", "float", "bool", "list", "dict", "tuple", "set", "Any", "List", "Dict",
+    "Optional", "Union", "Literal",
+];
+
+/// The type names that take arguments in brackets: `list[str]`.
+const TYPE_CONSTRUCTORS: &[&str] = &["list", "List", "dict", "Dict", "Optional", "Union", "Literal"];
+
+/// `expr` written back as a type, when it is one: `str`, `list[str]`,
+/// `str | None`, or the name of a class.
+fn shown_type(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::None => Some("None".to_string()),
+        Expr::Name(name) => Some(name.clone()),
+        Expr::BitOr { left, right } => {
+            Some(format!("{} | {}", shown_type(left)?, shown_type(right)?))
+        }
+        Expr::Subscript { value, index } => {
+            let Expr::Name(base) = value.as_ref() else {
+                return None;
+            };
+            if !TYPE_CONSTRUCTORS.contains(&base.as_str()) || base == "Literal" {
+                return None;
+            }
+            let arguments = match index.as_ref() {
+                Expr::Tuple(items) => items.iter().map(shown_type).collect::<Option<Vec<_>>>()?,
+                other => vec![shown_type(other)?],
+            };
+            Some(format!("{base}[{}]", arguments.join(", ")))
+        }
+        _ => None,
+    }
 }
 
 /// What a value is known to be.
@@ -606,6 +647,13 @@ impl<'a> Checker<'a> {
 
     fn check_statement(&mut self, statement: &Stmt, env: &Env) -> Result<(), ShellError> {
         match statement {
+            // `Ids = list[str]` and `MaybeText = str | None` name a type.
+            Stmt::Assign { target, value }
+                if matches!(value, Expr::BitOr { .. } | Expr::Subscript { .. }) =>
+            {
+                self.check_target(target, env)?;
+                self.check_type_position(value, env)
+            }
             Stmt::Assign { target, value } | Stmt::AugAssign { target, value, .. } => {
                 self.check_target(target, env)?;
                 self.check_expr(value, env)
@@ -764,13 +812,42 @@ impl<'a> Checker<'a> {
 
     fn check_expr(&mut self, expr: &Expr, env: &Env) -> Result<(), ShellError> {
         match expr {
-            Expr::Name(name) => self.check_name(name)?,
+            Expr::Name(name) => {
+                self.check_name(name)?;
+                if self.is_type_name(name) {
+                    return Err(type_as_value(name, None));
+                }
+            }
             Expr::Attribute { value, attr } => {
                 if let Some(known) = self.known(value, env) {
                     self.check_field(&known, &shown_expr(value), attr)?;
                 }
             }
             Expr::Call(call) => self.check_call(call, env)?,
+            Expr::MethodCall { method, named, .. } if method == "ask" => {
+                if let Some((_, Expr::Record(fields))) =
+                    named.iter().find(|(keyword, _)| keyword == "output")
+                {
+                    return Err(dict_as_output(fields));
+                }
+            }
+            // `type(x) == str`: the comparison reads `str` as a value.
+            Expr::Compare { left, comparators, .. } => {
+                let compared_type = std::iter::once(left.as_ref())
+                    .chain(comparators)
+                    .find_map(|side| match side {
+                        Expr::Name(name) if self.is_type_name(name) => Some(name),
+                        _ => None,
+                    });
+                if let Some(name) = compared_type {
+                    return Err(type_as_value(
+                        name,
+                        Some(format!(
+                            "To test what a value is, write `isinstance(x, {name})`"
+                        )),
+                    ));
+                }
+            }
             _ => {}
         }
         let mut result = Ok(());
@@ -779,7 +856,11 @@ impl<'a> Checker<'a> {
                 return;
             }
             if bound.is_empty() {
-                result = self.check_expr(child, env);
+                result = if takes_a_type(expr, child) {
+                    self.check_type_position(child, env)
+                } else {
+                    self.check_expr(child, env)
+                };
             } else {
                 // Comprehension targets and lambda parameters.
                 let mut inner = env.clone();
@@ -792,6 +873,43 @@ impl<'a> Checker<'a> {
             }
         });
         result
+    }
+
+    /// Whether `name` here means the type: one of [`TYPE_NAMES`] that the
+    /// program has not bound to something of its own.
+    fn is_type_name(&self, name: &str) -> bool {
+        self.check_names
+            && TYPE_NAMES.contains(&name)
+            && !self.is_local(name)
+            && !self.facts.globals.contains(name)
+    }
+
+    /// An expression where the runtime reads a type: the second argument of
+    /// `isinstance`, `output=` of `.ask()`, the function of `map`, and the
+    /// right side of an alias (`Ids = list[str]`). Type names are read as
+    /// types through `A | B`, `list[A]`, and a tuple or list of types;
+    /// anything else in it is an ordinary expression.
+    fn check_type_position(&mut self, expr: &Expr, env: &Env) -> Result<(), ShellError> {
+        match expr {
+            Expr::Name(name) if self.is_type_name(name) => Ok(()),
+            Expr::BitOr { left, right } => {
+                self.check_type_position(left, env)?;
+                self.check_type_position(right, env)
+            }
+            Expr::Subscript { value, index }
+                if matches!(value.as_ref(), Expr::Name(base)
+                    if TYPE_CONSTRUCTORS.contains(&base.as_str()) && self.is_type_name(base)) =>
+            {
+                self.check_type_position(index, env)
+            }
+            Expr::Tuple(items) | Expr::List(items) => {
+                for item in items {
+                    self.check_type_position(item, env)?;
+                }
+                Ok(())
+            }
+            other => self.check_expr(other, env),
+        }
     }
 
     fn check_name(&self, name: &str) -> Result<(), ShellError> {
@@ -1171,6 +1289,68 @@ fn record_hint(kind: &Kind, expected: Option<&TypeExpr>, facts: &Facts) -> Strin
 }
 
 /// `fix` or `fix.report`, for a message; `value` for anything else.
+/// Whether `child`, an argument of `parent`, is read as a type.
+fn takes_a_type(parent: &Expr, child: &Expr) -> bool {
+    let is = |argument: Option<&Expr>| argument.is_some_and(|argument| std::ptr::eq(argument, child));
+    match parent {
+        Expr::Call(call) if call.name == "isinstance" => is(call.positional.get(1)),
+        // `map(str, items)` converts each item; the runtime knows these by name.
+        Expr::Call(call) if call.name == "map" => {
+            is(call.positional.first())
+                && matches!(child, Expr::Name(name) if matches!(name.as_str(), "str" | "int" | "float"))
+        }
+        Expr::MethodCall { method, named, .. } if method == "ask" => is(named
+            .iter()
+            .find(|(keyword, _)| keyword == "output")
+            .map(|(_, value)| value)),
+        _ => false,
+    }
+}
+
+fn type_as_value(name: &str, hint: Option<String>) -> ShellError {
+    let hint = hint.unwrap_or_else(|| {
+        let record = "to say what fields a value has, declare a record class (`class Answer(Record):` with fields such as `path: str`)";
+        // The names that are also conversion functions.
+        if matches!(name, "str" | "int" | "float" | "bool" | "list" | "dict" | "tuple" | "set") {
+            format!(
+                "To convert a value call it (`{name}(x)`, or `lambda x: {name}(x)` where a function is wanted); {record}"
+            )
+        } else {
+            let mut record = record.to_string();
+            record[..1].make_ascii_uppercase();
+            record
+        }
+    });
+    type_error(format!(
+        "`{name}` is a type, and this line uses it as a value. Stone has no value for a type name, so the program would stop here when the line runs. A type is read as a type in an annotation (`path: str`), in `isinstance(x, str)`, in an alias (`Ids = list[str]`), and as `output=` of `.ask()`. {hint}"
+    ))
+}
+
+/// `.ask(output={{"path": str}})`: `output=` takes a type. The message shows
+/// the class to declare, with the fields the dict lists.
+fn dict_as_output(fields: &[(String, Expr)]) -> ShellError {
+    let typed = fields
+        .iter()
+        .map(|(field, value)| {
+            let is_name = field.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && field.chars().next().is_some_and(|c| !c.is_numeric());
+            let ty = shown_type(value)?;
+            is_name.then(|| format!("    {field}: {ty}"))
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|lines| !lines.is_empty());
+    let (class, read) = match (&typed, fields.first()) {
+        (Some(lines), Some((first, _))) => (
+            format!("class Answer(Record):\n{}", lines.join("\n")),
+            format!(" The answer is then a record: read `answer.{first}`, not `answer[\"{first}\"]`."),
+        ),
+        _ => ("class Answer(Record):\n    path: str\n    lines: list[str]".to_string(), String::new()),
+    };
+    type_error(format!(
+        "`output=` of `.ask()` takes a type, not a dict: a dict that lists fields is not a type in Stone, so this call would fail when it runs. Declare a record class with the fields, above the code that uses it, and pass the class:\n\n{class}\n\n... .ask(..., output=Answer){read}"
+    ))
+}
+
 fn shown_expr(expr: &Expr) -> String {
     match expr {
         Expr::Name(name) => name.clone(),
@@ -1230,6 +1410,40 @@ mod tests {
     const TYPES: &str = "class Fix(Record):\n    files: list[str]\n    why: str = \"\"\n\nclass Evidence(Record):\n    snippets: list[str]\n    fix: Fix\n\n";
 
     #[test]
+    fn a_type_name_used_as_a_value_is_rejected_before_the_run() {
+        assert_rejected(&[
+            ("fields = {\"path\": str}", "`str` is a type, and this line uses it as a value"),
+            ("kinds = [int, float]", "`int` is a type"),
+            ("fields = {\"lines\": list[str]}", "`list` is a type"),
+            ("Text = str", "`str` is a type"),
+            ("def show(kind):\n    return kind\nshow(dict)", "line 3: `dict` is a type"),
+            ("names = sorted([\"b\"], key=str)", "`lambda x: str(x)` where a function is wanted"),
+            ("x = 1\nsame = type(x) == int", "write `isinstance(x, int)`"),
+            ("shapes = [Optional[int]]", "`Optional` is a type, and this line uses it as a value"),
+            // `output=` takes a type; the message writes the class out.
+            (
+                "def plan():\n    return model.ask(\"q\", output={\"cmd\": list[str], \"expect_fail\": bool})",
+                "class Answer(Record):\n    cmd: list[str]\n    expect_fail: bool\n\n... .ask(..., output=Answer) The answer is then a record: read `answer.cmd`",
+            ),
+            (
+                "def plan():\n    return model.ask(\"q\", output={\"the path\": \"str\"})",
+                "`output=` of `.ask()` takes a type, not a dict",
+            ),
+        ]);
+        assert_accepted(&[
+            "x = 1\nprint(isinstance(x, int), isinstance(x, (int, float)), isinstance(x, [str, bool]), isinstance(x, str | None))",
+            "print(list(map(str, [1, 2])), list(map(int, [\"1\"])))",
+            "Ids = list[str]\nMaybe = str | None\nKind = Literal[\"a\", \"b\"]\nPair = dict[str, int]\nEither = Union[str, int]\nOpt = Optional[float]",
+            "def f(path: str, tags: list[str] | None = None) -> dict:\n    return {\"path\": str(path), \"n\": int(\"3\")}",
+            "def ask():\n    return [model.ask(\"q\", output=str), model.ask(\"q\", output=list[str]), model.ask(\"q\", output=Fix | None)]",
+            // The program's own binding of the name is an ordinary value.
+            "list = [1, 2]\nprint(list)\ndef f(str):\n    return {\"s\": str}",
+        ].map(|source| format!("{TYPES}{source}")).each_ref().map(String::as_str));
+        // So is a value an earlier call in the session left under the name.
+        check_in_session("print({\"kept\": set})", &["set"]).expect("a session value");
+    }
+
+    #[test]
     fn a_read_of_an_undefined_name_is_rejected_before_the_run() {
         assert_rejected(&[
             // In a function that is never called, after an effect.
@@ -1267,7 +1481,9 @@ mod tests {
             // Assigned in one branch only: the runtime decides.
             "if len([1]) > 0:\n    x = 1\nprint(x)",
             // Builtins, types, error types, the model, JSON spellings.
-            "class Plan(Record):\n    steps: list[str]\ndef f(v):\n    if isinstance(v, (str, int, RunResult, Plan, ValueError)):\n        return model.ask(\"q\", output=list[Plan])\n    return [true, false, null, Optional[Plan], Literal[\"a\"]]",
+            // Type names stand where a type is read; as values they are
+            // rejected (see `a_type_name_used_as_a_value_is_rejected_before_the_run`).
+            "class Plan(Record):\n    steps: list[str]\nMaybePlan = Optional[Plan]\nKind = Literal[\"a\"]\ndef f(v):\n    if isinstance(v, (str, int, RunResult, Plan, ValueError)):\n        return model.ask(\"q\", output=list[Plan])\n    return [true, false, null]",
             // A record class defined inside a function, used there and in
             // another function: the class statement registers it when it runs.
             "def plan():\n    class Step(Record):\n        text: str\n    return model.ask(\"q\", output=Step)\ndef other(s):\n    return isinstance(s, Step)",

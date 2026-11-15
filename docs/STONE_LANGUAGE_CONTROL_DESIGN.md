@@ -1709,6 +1709,71 @@ plus a two-page stage guide, with up to five repair rounds.
   cost yet: it would measure Qwen's Python habits and broken gates, not
   the edges.
 
+**Built after the trials (2026-11-14).** Two of the things above, both
+small.
+
+- *A command gate with no command.* `ensure command_succeeded()` holds
+  when the command the stage body returned (`return run(cmd)`) exited with
+  0, so the body can build the command while it runs. The named form is
+  unchanged. Two uses are rejected, before the run when the source states
+  them and when the stage is built otherwise: on an `agent_loop()` stage,
+  where the gate is checked after every step and any command the model ran
+  would open it; and on a body that never returns a value. A body that
+  returns something other than a command result leaves the gate
+  unsatisfied and the report says what to write.
+- *A type used as a value.* The before-run name check accepted `str`,
+  `list` and the other type names anywhere, because they are legal in
+  annotations and in `isinstance`; as values they stopped the program when
+  the line ran. They are now rejected before the run outside the places
+  the runtime reads a type (an annotation, `isinstance`, an alias,
+  `output=` of `.ask()`, `map(str, ...)`). A dict given as `output=` is
+  rejected in the same pass, and the message writes out the record class
+  to declare, with the dict's own fields. Stone gained no schema-as-dict
+  form: `output=` still takes a type.
+- Over the 1,747 Stone programs on hand (the repository's, and every
+  model-written draft from the trials), the two rules reject only the two
+  trial workflows that died of a type used as a value.
+
+*The writer trial again, with these in place* (same model, same request,
+the stage guide updated for the new gate form, ten workflows, up to five
+repair rounds):
+
+| | First trial | Second trial |
+|---|---|---|
+| First draft passes the before-run checks | 1 of 10 | 3 of 10 |
+| Passes in the end | 9 of 10 | 9 of 10 |
+| Rejections in all | 22 | 17 |
+| Rejections for a misplaced `ensure` | 12 | 8 (6 from one draft, see below) |
+| Passing drafts whose "tests pass" gate works as written | 2 of 9 | 9 of 9 |
+| Run on one task: ran to the end | 1 of 9 | 5 of 9 |
+| Run on one task: resolved | 1 of 9 | 2 of 9 |
+
+- Every passing draft used `return run(cmd)` with
+  `ensure command_succeeded()` for its check, with the command built while
+  the stage ran, and a record class for every `output=`. Neither new
+  rejection fired; the guide and the language doc were enough.
+- The four that died at run time: two subscripted a record taken from a
+  list (`match["path"]` on a search result, which the before-run check
+  cannot see), one called `stat()` on a file that was not there, one gave
+  `inputs=` a file path as a name.
+- The five that ran to the end all ended failed at their check, including
+  the two whose patch was correct. The check was right to fail: each ran
+  `python -m pytest` in a Django checkout, which has no pytest. The
+  workflows went back to the fix as told (up to the bound), but the fix
+  stage could not change the test command. The gate now does what it
+  says; choosing a test command that fits the repository is the
+  workflow's own problem.
+- The one draft that never passed was stuck for six rounds on "stage
+  `locate` has no `ensure` line" although it had one. Its prompt was a
+  triple-quoted string with text at the left margin, and the `workflow`
+  block reader ended the stage at the first such line. Fixed: a
+  multi-line string's text stays in the stage body, unchanged.
+
+Not done, noticed on the way: a builtin function's name is not a value
+either (`sorted(xs, key=len)` stops at run time with "unknown name
+`len`"). The same check could reject it before the run; making builtins
+values would be a language change.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

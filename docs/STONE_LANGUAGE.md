@@ -1001,7 +1001,7 @@ failure code.
 
 ### Type Check Before The Run
 
-Before any statement runs, one pass over the program rejects four kinds of
+Before any statement runs, one pass over the program rejects five kinds of
 mistake in how its steps are wired together. Each is a line that is certain
 to fail when it runs; the check reports it first, so no command or model
 call is spent reaching it. The error is a `stone_admission_error` that names
@@ -1020,6 +1020,7 @@ def compose(pack: Evidence, limit: int = 3) -> str:
 answer = compose(gather(issue))                  # 1: nothing defines `issue`
 compose()                                      # 3: missing required argument `pack`
 compose("some text")                           # 4: `pack` expected Evidence, got a str
+shape = {"snippets": list[str], "count": int}  # 5: `list` and `int` are types, not values
 ```
 
 1. **Unknown name.** A read of a name that no assignment, parameter, `def`,
@@ -1037,6 +1038,17 @@ compose("some text")                           # 4: `pack` expected Evidence, go
    twice, or a required one missing.
 4. **Argument type.** An argument whose type is visible, passed to a
    parameter or record field annotated with a type that does not accept it.
+5. **Type used as a value.** `str`, `int`, `float`, `bool`, `list`, `dict`,
+   `tuple`, `set`, `Any`, `Optional`, `Union`, or `Literal` read where a
+   value is expected: in a dict or a list, as an argument (`key=str`), in a
+   comparison (`type(x) == str`), or assigned to a name by itself. Stone has
+   no value for a type name. A type name is read as a type in an annotation,
+   in `isinstance(x, str)`, in an alias (`Ids = list[str]`,
+   `Text = str | None`), as `output=` of `.ask()`, and in `map(str, items)`.
+   A name the program binds itself (`list = [1, 2]`) is an ordinary value.
+   In the same way `.ask(output={"path": str})` is rejected: `output=` takes
+   a type, not a dict of field types, and the error writes out the record
+   class to declare instead.
 
 The check matches names and declared types and infers nothing else. A
 value's type is visible only when it is:
