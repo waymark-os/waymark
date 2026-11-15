@@ -951,16 +951,21 @@ fn expand_workflow_block_syntax(
                 index += 1;
 
                 let body_start = index;
+                // A multi-line string's text belongs to the body even when
+                // it is written at the left margin.
+                let mut in_string = None;
                 while index < lines.len() {
                     let body_line = lines[index];
-                    if body_line.trim().is_empty() {
-                        index += 1;
-                        continue;
+                    if in_string.is_none() {
+                        if body_line.trim().is_empty() {
+                            index += 1;
+                            continue;
+                        }
+                        if leading_spaces(body_line)? <= 4 {
+                            break;
+                        }
                     }
-                    let indent = leading_spaces(body_line)?;
-                    if indent <= 4 {
-                        break;
-                    }
+                    in_string = open_triple_quote(body_line, in_string);
                     index += 1;
                 }
                 let misplaced_before = misplaced.len();
@@ -1154,9 +1159,19 @@ fn parse_stage_body(
     let mut contracts = Vec::new();
     let mut agent_loop = false;
     let mut other_action = false;
+    let mut in_string = None;
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
+        // Text of a multi-line string: kept as written, since moving it
+        // would change the string.
+        let string_text = in_string.is_some();
+        in_string = open_triple_quote(line, in_string);
+        if string_text {
+            actions.push((line.to_string(), index));
+            index += 1;
+            continue;
+        }
         if line.trim().is_empty() {
             actions.push((String::new(), index));
             index += 1;
@@ -1241,6 +1256,57 @@ fn leading_spaces(line: &str) -> Result<usize, ShellError> {
         ));
     }
     Ok(line.len() - line.trim_start_matches(' ').len())
+}
+
+/// The triple quote (`"""` or `'''`) still open at the end of `line`, given
+/// the one open at its start. A line that starts inside such a string is
+/// text of the string, whatever its indentation.
+fn open_triple_quote(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
+    let mut rest = line;
+    // The quote of a string that ends on this line.
+    let mut single: Option<char> = None;
+    while let Some(character) = rest.chars().next() {
+        if let Some(delimiter) = open {
+            if rest.starts_with('\\') {
+                rest = &rest[1..];
+                rest = rest.chars().next().map_or("", |next| &rest[next.len_utf8()..]);
+            } else if rest.starts_with(delimiter) {
+                open = None;
+                rest = &rest[3..];
+            } else {
+                rest = &rest[character.len_utf8()..];
+            }
+            continue;
+        }
+        if let Some(quote) = single {
+            if character == '\\' {
+                rest = &rest[1..];
+                rest = rest.chars().next().map_or("", |next| &rest[next.len_utf8()..]);
+                continue;
+            }
+            if character == quote {
+                single = None;
+            }
+            rest = &rest[character.len_utf8()..];
+            continue;
+        }
+        if character == '#' {
+            break;
+        }
+        if rest.starts_with("\"\"\"") {
+            open = Some("\"\"\"");
+            rest = &rest[3..];
+        } else if rest.starts_with("'''") {
+            open = Some("'''");
+            rest = &rest[3..];
+        } else {
+            if character == '"' || character == '\'' {
+                single = Some(character);
+            }
+            rest = &rest[character.len_utf8()..];
+        }
+    }
+    open
 }
 
 fn delimiter_balance(source: &str) -> Option<i32> {
@@ -4301,6 +4367,53 @@ run task
             statement,
             Stmt::Expr(Expr::Call(call)) if call.name == "run"
         )));
+    }
+
+    #[test]
+    fn workflow_block_keeps_a_multiline_string_written_at_the_left_margin() {
+        // The prompt's text starts at column 0, as a triple-quoted string's
+        // text usually does. It is part of the stage body, unchanged, and
+        // the `ensure` after it is still the stage's gate.
+        let source = r#"workflow task:
+    stage locate(goal="find it"):
+        prompt = f"""Find the file.
+
+Issue:
+    ensure this line is text, as is 'this quote
+{issue}
+"""
+        note = '''one
+two'''  # """ in a comment opens nothing
+        write_text("out.txt", prompt + note)
+        ensure file_nonempty("out.txt")
+
+    stage fix(goal="fix it"):
+        write_text("fix.txt", "x")
+        ensure file_nonempty("fix.txt")
+"#;
+        let program = lower_source(source).expect("workflow lowers");
+        let stages = program
+            .statements
+            .iter()
+            .filter_map(|statement| match statement {
+                Stmt::FunctionDef(function) if function.stage.is_some() => Some(function),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stages.len(), 2);
+        let Some(Stmt::Assign { value: Expr::FormattedString(parts), .. }) = stages[0].body.first()
+        else {
+            panic!("the prompt is the body's first statement: {:?}", stages[0].body.first());
+        };
+        assert!(
+            matches!(parts.first(), Some(super::FormattedStringPart::Literal(text))
+                if text == "Find the file.\n\nIssue:\n    ensure this line is text, as is 'this quote\n"),
+            "{parts:?}"
+        );
+        let Some(Stmt::Assign { value: Expr::String(note), .. }) = stages[0].body.get(1) else {
+            panic!("the note is the second statement");
+        };
+        assert_eq!(note, "one\ntwo");
     }
 
     #[test]
