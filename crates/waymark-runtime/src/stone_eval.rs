@@ -7076,25 +7076,31 @@ impl Evaluator<'_> {
     }
 
     fn eval_command_succeeded_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
-        let [argv] = call.positional.as_slice() else {
-            return Err(workflow_error(
-                "command_succeeded() requires exactly one positional argv list",
-            ));
-        };
         if !call.named.is_empty() {
             return Err(workflow_error(
                 "command_succeeded() does not accept keyword arguments",
             ));
         }
-        let value = self
-            .eval_expr_value(argv)?
-            .into_nu_value("command_succeeded")?;
-        let argv = value_to_string_list(&value, "command_succeeded argv")?;
-        if argv.is_empty() || argv.len() > 64 {
-            return Err(workflow_error(
-                "command_succeeded() argv must contain between one and 64 strings",
-            ));
-        }
+        let argv = match call.positional.as_slice() {
+            [] => None,
+            [argv] => {
+                let value = self
+                    .eval_expr_value(argv)?
+                    .into_nu_value("command_succeeded")?;
+                let argv = value_to_string_list(&value, "command_succeeded argv")?;
+                if argv.is_empty() || argv.len() > 64 {
+                    return Err(workflow_error(
+                        "command_succeeded() argv must contain between one and 64 strings; write command_succeeded() with no argument to accept whichever command the stage body returns",
+                    ));
+                }
+                Some(argv)
+            }
+            _ => {
+                return Err(workflow_error(
+                    "command_succeeded() takes one argv list, or no argument to accept whichever command the stage body returns",
+                ));
+            }
+        };
         Ok(RuntimeValue::WorkflowEvidenceSource(
             Box::new(WorkflowEvidenceSource::CommandSucceeded { argv }),
         ))
@@ -7355,6 +7361,9 @@ impl Evaluator<'_> {
                 "@stage agent_loop=True uses max_actions as its sole decision budget; do not also provide max_attempts",
             ));
         }
+        if agent_loop && evidence.accepts_any_command() {
+            return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_IN_AGENT_LOOP));
+        }
         let max_attempts = if agent_loop {
             max_actions
         } else {
@@ -7467,6 +7476,9 @@ impl Evaluator<'_> {
                 return Err(workflow_error(
                     "workflow_stage(agent_loop=True) uses max_actions as its sole decision budget; do not also provide max_attempts",
                 ));
+            }
+            if evidence.accepts_any_command() {
+                return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_IN_AGENT_LOOP));
             }
             max_attempts = max_actions;
         }
@@ -8606,8 +8618,9 @@ impl Evaluator<'_> {
                     .map_err(|error| workflow_evidence_source_error(workflow, stage, phase, error))
             }
             WorkflowEvidenceSource::CommandSucceeded { argv } => {
-                let (satisfied, summary) = workflow_command_evidence(&context, argv)?;
-                let encoded = serde_json::to_string(argv).unwrap_or_else(|_| "[]".to_string());
+                let (satisfied, summary, observed) =
+                    workflow_command_evidence(&context, argv.as_deref())?;
+                let encoded = serde_json::to_string(&observed).unwrap_or_else(|_| "[]".to_string());
                 let references = satisfied
                     .then(|| vec![format!("command:{encoded}:exit=0")])
                     .unwrap_or_default();
@@ -17255,35 +17268,38 @@ fn workflow_context_outcome(context: &Value) -> Option<&Record> {
 
 fn workflow_command_evidence(
     context: &Value,
-    expected: &[String],
-) -> Result<(bool, String), ShellError> {
-    let expected_text = serde_json::to_string(expected).unwrap_or_else(|_| "[]".to_string());
+    expected: Option<&[String]>,
+) -> Result<(bool, String, Vec<String>), ShellError> {
+    let encode = |argv: &[String]| serde_json::to_string(argv).unwrap_or_else(|_| "[]".to_string());
     let summary = |text: String| bounded_text(&text, 1_024);
+    let wanted = match expected {
+        Some(expected) => format!("command {}", encode(expected)),
+        None => "the command the stage body returns".to_string(),
+    };
     let Some(outcome) = workflow_context_outcome(context) else {
         return Ok((
             false,
-            summary(format!(
-                "command {expected_text} has no stage action outcome yet"
-            )),
+            summary(format!("{wanted} has no stage action outcome yet")),
+            Vec::new(),
         ));
     };
     let Some(argv) = outcome.get("argv") else {
-        return Ok((
-            false,
-            summary(format!(
-                "latest stage action does not identify command {expected_text}"
-            )),
-        ));
+        let text = match expected {
+            Some(_) => format!("latest stage action does not identify {wanted}"),
+            None => "the stage body did not return a command result; end the body with `return run([...])`".to_string(),
+        };
+        return Ok((false, summary(text), Vec::new()));
     };
     let observed = value_to_string_list(argv, "command_succeeded outcome argv")?;
-    let observed_text = serde_json::to_string(&observed).unwrap_or_else(|_| "[]".to_string());
-    if observed != expected {
-        return Ok((
-            false,
-            summary(format!(
-                "expected command {expected_text}, observed {observed_text}"
-            )),
-        ));
+    let observed_text = encode(&observed);
+    if let Some(expected) = expected {
+        if observed != expected {
+            return Ok((
+                false,
+                summary(format!("expected {wanted}, observed {observed_text}")),
+                observed,
+            ));
+        }
     }
     let ok = outcome
         .get("ok")
@@ -17295,16 +17311,21 @@ fn workflow_command_evidence(
         _ => None,
     });
     if ok && exit_code.unwrap_or(0) == 0 {
-        Ok((true, summary(format!("command {expected_text} succeeded"))))
+        Ok((
+            true,
+            summary(format!("command {observed_text} succeeded")),
+            observed,
+        ))
     } else {
         Ok((
             false,
             summary(format!(
-                "command {expected_text} failed{}",
+                "command {observed_text} failed{}",
                 exit_code
                     .map(|code| format!(" with exit code {code}"))
                     .unwrap_or_default()
             )),
+            observed,
         ))
     }
 }
@@ -26623,6 +26644,109 @@ emit({
             })
         );
         cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn command_gate_without_a_command_checks_what_the_stage_body_returned() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-any-command-gate")?;
+        // `check` builds its command while it runs and passes on the third
+        // round. `build` returns a command that always succeeds; it takes
+        // `fix` as input, so it runs again each round instead of being
+        // skipped for the result of the round before.
+        let program = lower_source(
+            r#"state = {"fixes": 0, "builds": 0}
+
+workflow fix_issue:
+    stage fix(goal="edit the code"):
+        state["fixes"] = state["fixes"] + 1
+        return run(["sh", "-c", "printf " + str(state["fixes"]) + " > flag.txt"])
+        ensure command_succeeded()
+
+    stage build(goal="build", inputs=["fix"]):
+        state["builds"] = state["builds"] + 1
+        result = run(["sh", "-c", "echo built"])
+        return result
+        ensure command_succeeded()
+
+    stage check(goal="the chosen test passes", inputs=["build"], on_fail="fix", max_returns=3):
+        wanted = "3"
+        cmd = ["sh", "-c", "test \"$(cat flag.txt)\" = " + wanted]
+        return run(cmd)
+        ensure command_succeeded()
+
+    stage report(goal="say what was checked"):
+        return {"ok": True, "note": "no command here"}
+        ensure command_succeeded()
+
+report = workflow_run(fix_issue)
+emit({
+    "ok": report.ok,
+    "failed_stage": report.failed_stage,
+    "state": state,
+    "rounds": len(report.returns),
+    "first_failure": report.returns[0].summary,
+    "check": report.stages[2].evidence,
+    "report": report.stages[3].evidence.summary,
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["state"], json_value!({"fixes": 3, "builds": 3}));
+        assert_eq!(value["rounds"], json_value!(2));
+        assert!(
+            value["first_failure"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("failed with exit code 1")),
+            "{value}"
+        );
+        assert_eq!(value["check"]["satisfied"], json_value!(true));
+        assert_eq!(
+            value["check"]["evidence"],
+            json_value!(["command:[\"sh\",\"-c\",\"test \\\"$(cat flag.txt)\\\" = 3\"]:exit=0"])
+        );
+        // A body that returns something other than a command result does
+        // not satisfy the gate, and the report says what to write.
+        assert_eq!(value["ok"], json_value!(false));
+        assert_eq!(value["failed_stage"], json_value!("report"));
+        assert!(
+            value["report"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("did not return a command result")),
+            "{value}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn command_gate_without_a_command_is_refused_on_an_agent_loop() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-any-command-gate-agent")?;
+        // `agent_loop=` is computed, so the before-run check cannot see it.
+        let program = lower_source(
+            r#"def act(step):
+    return run(["true"])
+
+looping = True
+
+@stage(evidence=command_succeeded(), agent_loop=looping, max_actions=2)
+def check(step):
+    return act(step)
+"#,
+        )?;
+        let Err(error) =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+        else {
+            panic!("an agent loop cannot use command_succeeded() with no command");
+        };
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains("In an agent_loop() stage the gate is checked after every step"),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(root);
         Ok(())
     }
 

@@ -30,6 +30,12 @@ use crate::stone_record_access::for_each_child;
 /// The most times one stage may send its workflow back (`max_returns`).
 pub(crate) const MAX_WORKFLOW_RETURNS: u32 = 8;
 
+/// `command_succeeded()` with no command accepts whichever command the
+/// stage's action returned. A plain-code body states that command; in an
+/// agent loop the gate is checked after every step, so any command the
+/// model ran (an `ls`, say) would open it.
+pub(crate) const ANY_COMMAND_GATE_IN_AGENT_LOOP: &str = "command_succeeded() with no command accepts whichever command the stage body returns, so it only fits a stage whose body is plain code ending in `return run([...])`. In an agent_loop() stage the gate is checked after every step and any successful command would satisfy it; name the command there: command_succeeded([\"python\", \"-m\", \"pytest\", \"-q\"])";
+
 /// One input of a stage: the producing stage and, when the consumer selects
 /// fields, each field with the kind it expects.
 pub(crate) struct InputView<'a> {
@@ -143,7 +149,7 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     };
     for (offset, statement) in program.statements.located() {
         if let Stmt::FunctionDef(function) = statement {
-            if let Some(problem) = bound_problem(function) {
+            if let Some(problem) = bound_problem(function).or_else(|| gate_problem(function)) {
                 return Err(located(problem, offset));
             }
         }
@@ -215,6 +221,65 @@ fn bound_problem(function: &FunctionDef) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A gate that is, or contains, `command_succeeded()` with no command, on a
+/// stage that cannot satisfy it: an agent loop, or a plain-code body that
+/// never returns a value.
+fn gate_problem(function: &FunctionDef) -> Option<String> {
+    fn accepts_any_command(evidence: &Expr) -> bool {
+        let Expr::Call(call) = evidence else {
+            return false;
+        };
+        match call.name.as_str() {
+            "command_succeeded" => call.positional.is_empty() && call.named.is_empty(),
+            "all_evidence" => call.positional.iter().any(accepts_any_command),
+            _ => false,
+        }
+    }
+    let stage = function.stage.as_ref()?;
+    if !accepts_any_command(&stage.evidence) {
+        return None;
+    }
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name,
+        _ => &function.name,
+    };
+    // A `stage` block's body is followed by a generated `return` of a plain
+    // successful action, for a body that falls off the end. It is not a
+    // command result, so it does not count.
+    let body: &[Stmt] = &function.body;
+    let written = if function.name.starts_with("__stone_workflow_") {
+        &body[..body.len().saturating_sub(1)]
+    } else {
+        body
+    };
+    match stage.agent_loop {
+        Some(Expr::Bool(true)) => Some(format!("stage `{name}`: {ANY_COMMAND_GATE_IN_AGENT_LOOP}")),
+        None | Some(Expr::Bool(false)) if !returns_a_value(written) => Some(format!(
+            "stage `{name}` has the gate command_succeeded(), which checks the command result the stage body returns, but the body never returns one. End the body with `return run([...])`, or return the result it kept: `result = run(cmd)` ... `return result`"
+        )),
+        _ => None,
+    }
+}
+
+/// Whether any path through `statements` has a `return` with a value.
+fn returns_a_value(statements: &[Stmt]) -> bool {
+    statements.iter().any(|statement| match statement {
+        Stmt::Return(value) => value.is_some(),
+        Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+            returns_a_value(body)
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => returns_a_value(then_branch) || returns_a_value(else_branch),
+        Stmt::Try { body, handlers } => {
+            returns_a_value(body) || handlers.iter().any(|handler| returns_a_value(&handler.body))
+        }
+        _ => false,
+    })
 }
 
 /// What a top-level `@stage` function states as literals.
@@ -512,6 +577,38 @@ mod tests {
 
     const FINDINGS: &str =
         "decision_recorded(resolved={\"target\": {\"kind\": \"path\", \"question\": \"Which file?\"}})";
+
+    #[test]
+    fn a_command_gate_without_a_command_needs_a_body_that_returns_one() {
+        let block = |body: &str| format!("workflow w:\n    stage check(goal=\"c\"):\n{body}        ensure command_succeeded()\n");
+        // The body runs a command but never returns it.
+        let error = rejected(&block("        result = run([\"true\"])\n"));
+        assert!(
+            error.contains("stage `check` has the gate command_succeeded()")
+                && error.contains("the body never returns one"),
+            "{error}"
+        );
+        // An agent loop: any command the model ran would open the gate.
+        let agent = "def agent_loop(step):\n    return run([\"true\"])\n\n".to_string()
+            + &block("        agent_loop()\n");
+        let error = rejected(&agent);
+        assert!(error.contains("In an agent_loop() stage the gate is checked after every step"), "{error}");
+        let error = rejected(
+            "@stage(evidence=all_evidence(file_nonempty(\"a\"), command_succeeded()), agent_loop=True, max_actions=2)\ndef check(step):\n    return run([\"true\"])\n",
+        );
+        assert!(error.contains("stage `check`: command_succeeded() with no command"), "{error}");
+
+        for source in [
+            block("        return run([\"true\"])\n"),
+            block("        result = run([\"true\"])\n        if result.ok:\n            return result\n"),
+            // A named command is checked against what ran, as before.
+            "workflow w:\n    stage check(goal=\"c\"):\n        run([\"true\"])\n        ensure command_succeeded([\"true\"])\n".to_string(),
+            "@stage(evidence=command_succeeded())\ndef check(step):\n    return run([\"true\"])\n".to_string(),
+        ] {
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+        }
+    }
 
     #[test]
     fn wiring_mistakes_in_a_workflow_block_are_rejected_before_the_run() {

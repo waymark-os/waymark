@@ -107,11 +107,15 @@ report = workflow_run(workflow("build", build_artifact))"#,
     },
     StoneHelpEntry {
         name: "command_succeeded",
-        signature: r#"command_succeeded(argv: list[str]) -> workflow_evidence_spec"#,
-        use_when: "Require the latest stage action to be the exact command and to have completed successfully.",
-        examples: &[r#"ran = command_succeeded(["node", "vm.js"])"#],
+        signature: r#"command_succeeded(argv: list[str] | None = None) -> workflow_evidence_spec"#,
+        use_when: "Require the latest stage action to be the exact command and to have completed successfully. With no argument, in a stage whose body is plain code: require whichever command the body returned (`return run(cmd)`) to have exited with 0, so the command can be chosen while the stage runs.",
+        examples: &[
+            r#"ran = command_succeeded(["node", "vm.js"])"#,
+            r#"ran = command_succeeded()"#,
+        ],
         avoid: &[
             "This is action-scoped evidence and is unsatisfied before a stage action runs.",
+            "command_succeeded() with no command is rejected on an agent_loop() stage, where any command the model ran would satisfy it, and on a stage body that never returns a value; name the command there.",
             "Add stdout_nonempty() as a separate contract (all_evidence(...)) when observable output is also required.",
         ],
         aliases: &[],
@@ -2116,7 +2120,7 @@ const STONE_HELP_TOPICS: &[StoneHelpTopic] = &[
         summary: "Author a sequential evidence-gated task harness with optional one-decision agent control inside each bounded stage.",
         bullets: &[
             "Write `workflow name:` at top level, indent `stage name(goal=..., inputs=..., max_actions=..., checkpoint=...):` by four spaces, place direct `ensure <typed evidence>` contracts in the stage body, and execute with `run name` or workflow_run(name). Use inputs=[\"inspect\"] to import all producer findings or inputs={\"inspect\": {\"field\": \"kind\"}} for a checked selective interface.",
-            "A deterministic stage may contain ordinary Stone effects; inside its body `step` is the stage context (step.stage_outputs, step.returned, step.attempt), and ending the body with `return run([...])` hands that command's result to `ensure command_succeeded([...])`. `agent_loop()` must be its only executable action and resolves to a visible `def agent_loop(step)` callback, such as examples/scripts/standard_stage_agent.stone.",
+            "A deterministic stage may contain ordinary Stone effects; inside its body `step` is the stage context (step.stage_outputs, step.returned, step.attempt), and ending the body with `return run(cmd)` hands that command's result to the gate: `ensure command_succeeded()` then holds when that command exited with 0, whatever the body chose to run, and `ensure command_succeeded([...])` when it was also exactly the command named. An `ensure` line is fixed when the stage is declared, so it cannot name the body's variables. `agent_loop()` must be its only executable action and resolves to a visible `def agent_loop(step)` callback, such as examples/scripts/standard_stage_agent.stone.",
             "The kernel calls that callback once per decision, checks every ensure contract after each returned action, and stops after max_actions; the callback receives goal, current missing evidence, previous outcome, and completed stages in step.",
             "A finish claim is only another returned action. It cannot advance a stage while evidence remains missing.",
             "Add on_fail=\"fix\", max_returns=2 to a stage to go back to the earlier stage `fix` when its evidence stays missing; `fix` runs again and receives the failure in step.returned (failed_stage, summary, outcome), and every stage whose inputs name a stage that ran again runs again too. Add when=f to skip a stage when f(step) is False. Wiring mistakes (an input or on_fail that names no earlier stage, an input field the producer does not declare) are rejected before the program runs.",

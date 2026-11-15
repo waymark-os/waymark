@@ -115,8 +115,10 @@ pub(super) enum WorkflowEvidenceSourceValue {
         format: Option<String>,
         nonempty: bool,
     },
+    /// `argv` names the command the stage body must return. `None` is the
+    /// form with no argument: whichever command the body returned.
     CommandSucceeded {
-        argv: Vec<String>,
+        argv: Option<Vec<String>>,
     },
     StdoutNonempty,
     DecisionRecorded {
@@ -127,6 +129,16 @@ pub(super) enum WorkflowEvidenceSourceValue {
 }
 
 impl WorkflowEvidenceSourceValue {
+    /// Whether the gate is, or contains, `command_succeeded()` with no
+    /// command: it accepts whichever command the stage's action returned.
+    pub(super) fn accepts_any_command(&self) -> bool {
+        match self {
+            Self::CommandSucceeded { argv: None } => true,
+            Self::All(sources) => sources.iter().any(Self::accepts_any_command),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_session_persistable(&self) -> bool {
         match self {
             Self::Handler(handler) => handler.is_session_persistable(),

@@ -141,9 +141,29 @@ works when `cmd` is already final at the top level. Two consequences:
 - A gate that the body satisfies on every path checks nothing. A stage that
   writes its gate file whether or not its tests passed is always reported
   complete and never goes back.
-- When what must hold is only known while the stage runs (the tests it
-  chose, say), write the gate as a function. It is called before the body,
-  so it has to answer for "not run yet" as well as after it:
+- When the command that must succeed is only known while the stage runs
+  (the tests it chose, say), return its result from the body and write the
+  gate with no command. `ensure command_succeeded()` holds when the command
+  the body returned exited with 0:
+
+```stone
+workflow check_fix:
+    stage verify(goal="the chosen tests pass"):
+        tests = ["tests/test_x.py"]
+        return run(["python", "-m", "pytest", "-q"] + tests)
+        ensure command_succeeded()
+```
+
+The form with no command is for a stage whose body is plain code. It is
+rejected before the run on an `agent_loop()` stage, where the gate is
+checked after every step and any command the model ran would satisfy it,
+and on a body that never returns a value. A body that returns something
+other than a command result leaves the gate unsatisfied, and the report
+says so.
+
+For a condition that is not one command's exit status, write the gate as a
+function. It is called before the body as well, so it has to answer for
+"not run yet", and a satisfied answer needs at least one reference:
 
 ```stone
 state = {"tests": None}
@@ -232,7 +252,9 @@ built otherwise:
 - `max_returns` without `on_fail`, or outside 1 to 8;
 - an input names a stage that is not earlier;
 - an input selects a field the producing stage does not declare, or with
-  another kind.
+  another kind;
+- `command_succeeded()` with no command on an `agent_loop()` stage, or on a
+  stage whose body never returns a value.
 
 A stage that takes input from a stage with `when=` is reported as a
 warning; the program still runs.
