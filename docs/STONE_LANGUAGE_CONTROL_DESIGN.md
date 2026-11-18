@@ -1761,8 +1761,12 @@ repair rounds):
   `python -m pytest` in a Django checkout, which has no pytest. The
   workflows went back to the fix as told (up to the bound), but the fix
   stage could not change the test command. The gate now does what it
-  says; choosing a test command that fits the repository is the
-  workflow's own problem.
+  says. The wrong command came from the task brief given to the writers,
+  whose one example of running tests is `python -m pytest`; that is right
+  for most of the pilot repositories and wrong for Django (sympy, which
+  has its own runner too, was not checked). The brief has to name the
+  test runner per repository (`run_tests` has `runner="django"` and
+  `runner="sympy"`) before these workflows are run on those tasks.
 - The one draft that never passed was stuck for six rounds on "stage
   `locate` has no `ensure` line" although it had one. Its prompt was a
   triple-quoted string with text at the left margin, and the `workflow`
@@ -1773,6 +1777,311 @@ Not done, noticed on the way: a builtin function's name is not a value
 either (`sorted(xs, key=len)` stops at run time with "unknown name
 `len`"). The same check could reject it before the run; making builtins
 values would be a language change.
+
+**An error raised in a stage body (built 2026-11-14, after the third
+trial).** In the third trial one workflow raised `ValueError("edit
+failed")` inside its fix stage, which declared `max_attempts=3` and
+`on_fail="locate"`; the writer expected a retry or a way back, and the
+error ended the program on every task. Decided with the user: in a stage
+that declares `on_fail`, an error the body raises is a failure of the
+stage. No further attempt is made; the workflow goes back as for a gate
+that did not hold, with `the stage body raised ValueError: ...` as the
+summary and the error record as `step.returned.outcome`. When the returns
+are used up, `workflow_run` returns the failed report and the program keeps
+going. A stage without `on_fail` lets the error end the program as before;
+the message now names the stage and what was raised instead of the
+internal error structure.
+
+### 5.12 Comparing A Test Run With The Unchanged Code (Measured 2026-11-14, Not Built)
+
+The third trial (free Qwen writes ten staged SWE workflows, nine run on
+the 13 pilot tasks) showed that a workflow's own "the tests pass" gate and
+the real outcome disagree in both directions. In the first 40 runs:
+
+- The three runs whose gate passed were all unresolved. Two of them, from
+  one workflow, passed with an empty patch: the gate ran tests that already
+  pass on the unchanged code, so it said nothing about the fix.
+- The three resolved runs all failed their gate. On pytest-7205 the fix
+  changes output that nine visible tests pin; the official fix edits those
+  tests too, so "no test fails" cannot hold for any correct fix.
+- Django gates failed because the model chose test files where the runner
+  takes dotted names; no fix can satisfy those.
+
+SWE-bench itself decides with a comparison, not one run: tests that failed
+before the change must pass after it, and tests that passed before must
+still pass. A gate of that shape needs a run of the same tests on the
+unchanged code.
+
+**Options.**
+
+1. *Comparison only.* `run_tests(cmd, runner=..., baseline=before)`, where
+   `before` is a `TestRun` the program made earlier. The result adds
+   `fixed` (did not pass in `before`, passes now), `broken` (passed in
+   `before`, fails now), and `still_failing`, and `ok` means: complete,
+   `fixed` not empty, `broken` empty. Small and mechanical, but the
+   program must run the same tests before the fix, so tests chosen or
+   written after the fix (the usual case in the trials) have no baseline,
+   and a new test that passes after the fix counts as fixed whether or not
+   it would have failed before.
+2. *Both runs in one call (leaning).* `run_tests(cmd, runner=...,
+   compare_without=paths)`: set aside the changes to `paths` (the files the
+   fix edited), run the tests, put the changes back, run them again, and
+   compare as in option 1. The program says which files are the fix, so no
+   rule about what counts as a test file is built in. The tests are chosen
+   when the stage runs, and a test the workflow wrote itself is run on both
+   sides. Mechanism only: the comparison and the meaning of `ok` are fixed;
+   which tests to run and which files to set aside stay the program's.
+3. *Nothing new.* The program does it with `run(["git", "stash", ...])`
+   and compares `passed_tests` lists itself. Possible today; the trials
+   suggest small models will not write it correctly.
+
+What option 2 would catch, against the first 40 runs: the empty-patch
+passes (nothing fixed); a self-written repro test that already passes on
+the old code (the false confidence seen in the earlier SWE pilot);
+failures that were there before the change. What it would not catch: the
+pytest-7205 case (the pinned tests are `broken`, so the gate still fails),
+and wrong test names (nothing runs on either side).
+
+**Measurement before building.** Rerun each finished run's own last gate
+command on the unchanged repository and on the repository with the run's
+patch, compute `fixed` and `broken`, and compare three verdicts with the
+graded outcome: the gate as it ran, the option 2 gate, and resolved.
+
+**Measured (2026-11-14, after the full pilot).** The full pilot: 117 runs,
+8 resolved (7%); 78 ran to the end, 38 died, 1 timed out. 54 runs went back
+at least once and none of them then passed their gate; 6 were resolved
+anyway. A gate that passed meant little: 13 runs, 2 resolved, 7 of the 13
+with an empty patch.
+
+Of the 60 graded runs with a non-empty patch, 54 had a test command in the
+trace to replay (each run in a fresh task container, with and without the
+patch):
+
+| verdict                                   | passed | of which resolved |
+|-------------------------------------------|-------:|------------------:|
+| the gate as it ran                        | 7      | 2                 |
+| option 2 (fixed not empty, broken empty)  | 0      | 0                 |
+| no new failures only (broken empty)       | 33     | 5                 |
+| resolved (graded)                         | 8      | 8                 |
+
+Option 2 would have passed no run, including all 8 resolved ones. The
+cause is not the comparison: in 53 of the 54 replays no test failed on
+the unchanged code and passed with the patch, because no workflow ran a
+test that shows the bug. The commands ran existing test files near the
+change (which already pass), whole suites, or test names the model made
+up. The workflows that write a reproduction keep it as a plain script in
+the scratch directory, outside the test runner and outside the patch.
+(The one replay with "fixed" tests, a whole-suite `bin/test`, was
+incomplete on both sides.) The "no new failures" half alone carries no
+signal here: it passed 5 of 8 resolved runs and 28 of 46 unresolved ones.
+
+**Conclusion.** Do not build option 2 yet. The comparison only helps when
+the workflow has a test that fails on the unchanged code, and the
+model-written workflows do not make one. The next step is the
+reproduction, not the gate: a stage that writes the issue's test as a test
+file the repository's runner collects, then a gate that runs it. Once
+workflows do that, option 2 is the check that the new test really failed
+before the fix (the earlier SWE pilot showed self-written reproductions
+that pass on the old code give false confidence). Scripts and rows:
+scratchpad `e14/replay.py`, `e14/replay.jsonl`.
+
+**Fourth trial: a test written first (2026-11-15).** The task brief and
+the stage guide were changed so the workflow, before any edit, writes the
+issue as a new `test_issue_repro.py` the repository's runner collects,
+runs it, and passes the stage only when the run is complete and has a
+failure (the gate file is written only then); the final stage runs that
+test with the existing tests of the changed code. Free Qwen wrote ten
+workflows: all ten passed the before-run check (five on the first draft),
+and all ten have the test-first stage gated on a failing run. The harness
+also saved the untracked test files each run left, so the replay could run
+the workflow's own test with and without its patch.
+
+| | third trial | fourth trial |
+|---|---:|---:|
+| runs | 117 | 130 |
+| resolved | 8 | 4 |
+| died | 38 | 62 |
+| own gate passed / of which resolved | 13 / 2 | 5 / 2 |
+| gate passes with an empty patch | 7 | 3 |
+
+The test-first stage did its job: in 53 of the 65 runs that reached it a
+failing test was found. On the 39 runs with a patch, the workflow's own
+test agreed with the grading: it failed before and passed after in 2 runs,
+both resolved; it still failed after the patch in 28 runs, 27 of them
+unresolved. A gate on "this test failed before and passes now, nothing
+else newly fails" passed 2 runs, both resolved; "nothing newly fails"
+alone passed 29, of which 4 resolved. So the gate is now trustworthy where
+it passes; what is missing is fixes, not checking.
+
+The lower resolve count comes from run-time deaths, each one mistake
+repeated in all of a workflow's runs, and each tied to writing more setup
+code (detecting the repository kind, building test commands):
+
+- 22 runs (w08, w10): `stat(path) is not None` to test whether
+  `tests/runtests.py` exists; `stat` raises on a missing path. The third
+  trial lost 11 runs the same way, and the help note added after it did
+  not stop it.
+- 13 runs (w06): `"... %s ..." % kind`; Stone has no `%` formatting of
+  strings.
+- 13 runs (w09): `.exit_code` read from a helper that builds a command
+  list and never runs it.
+- 7 runs (w01): the workflow raises its own error when the model names no
+  file to edit.
+
+One more loss did not show as a death: w07 gates its fix stage and its
+patch stage on the setup stage's file. Both are already satisfied when
+reached, so the fix only runs after the workflow goes back, and the patch
+stage never runs; every w07 run emitted an empty patch, including three
+whose own test passed after the fix. The rule that a stage whose gate
+already holds is not run was in the stage guide; the writer did not
+follow it.
+
+Option 2 is still not needed: with a test written first, a gate built
+from today's pieces (the test-first stage plus `command_succeeded()` on
+the final run) already gave no false passes on the replayed runs.
+Scripts and rows: scratchpad `e15/`.
+
+**Fifth trial: the fourth trial's deaths checked before the run
+(2026-11-16).** Four things were added after the fourth trial: an
+`exists(path)` builtin, and three before-run rejections: a host record
+(such as `stat(path)`) compared with None, `%` used on a string, and a
+stage whose gate only checks files that an earlier stage's gate already
+checks. The brief and stage guide were the same as in the fourth trial.
+Free Qwen wrote ten new workflows. All ten passed the check (four on the
+first draft), nine use `exists`, and the reused-gate rule rejected one
+draft, which the writer then fixed.
+
+| | third | fourth | fifth |
+|---|---:|---:|---:|
+| runs | 117 | 130 | 130 |
+| resolved | 8 | 4 | 14 |
+| died | 38 | 62 | 46 |
+| own gate passed / of which resolved | 13 / 2 | 5 / 2 | 9 / 8 |
+| gate passes with an empty patch | 7 | 3 | 0 |
+
+None of the fourth trial's deaths came back: no `stat` compared with None,
+no `%` on a string, no gate reused from an earlier stage. On the 38 runs
+with a patch:
+
+- The workflow's own test failed before the patch and passed after it in
+  13 runs, 10 of which were resolved. In the other 3 runs the test did
+  not cover what the grading tests check.
+- The test still failed after the patch in 18 runs; 3 of these were
+  resolved anyway.
+- The gate as it ran passed 9 runs, 8 of them resolved. The ninth run
+  (xarray) fixed its own test but not the graded case.
+
+Going back still did not turn a failed check into a passing one. 33 runs
+went back, none passed their gate afterward, and 6 were resolved anyway.
+
+The deaths were a new set of mistakes, again each one repeated across a
+workflow's runs:
+
+- 26 runs (w06, w09): these two workflows used the older `@stage(...)`
+  decorator form instead of the `workflow` block. In that form a stage
+  body must return a record with `ok`, and a gate must be built with
+  `workflow_evidence(...)` from a bool. w06's setup stage returned
+  nothing, and the error message said only "expected record, got
+  NoneType". w09 first wrote `bool(a and b)`, which was rejected because
+  `bool` is not a Stone function. Its fix dropped the `bool`, so the gate
+  received a list.
+- 9 runs (w10): `run_tests(..., runner=kind)`, where the workflow's own
+  repository detector returns `"other"` for plain pytest repositories.
+- 3 runs (w05): `t.error_count` on a `TestRun`. The before-run check
+  knows field names only for records the program declares, not for host
+  records.
+- 10 runs (w02, w05): edits whose old text was not in the file, and a
+  doubled `/testbed//testbed` path. These are fix-stage failures in
+  stages without `on_fail`, so the error ended the program.
+
+Two workflows ran but could never succeed:
+
+- w04 gates its plain-code locate stage on `decision_recorded(...)`,
+  which only an agent-loop stage can satisfy, so all 13 runs stopped
+  there.
+- w07 declares its workflow but never calls `workflow_run`, so nothing
+  ran.
+
+Scripts and rows: scratchpad `e16/`.
+
+**Same workflows, stronger runner (2026-11-17).** To tell the writer's
+part from the runner's part, the two best Qwen-written workflows of the
+fifth trial (w03, w08) were run unchanged on the 13 tasks, once with
+Haiku 5.5 and once with Sonnet 5.5 doing the model calls.
+
+| runner | resolved / 26 | own test fixed (resolved) | gate as written passed (resolved) | resolved, gate failed | went back / then passed |
+|---|---:|---:|---:|---:|---:|
+| Qwen-flash | 9 | 8 (7) | 6 (5) | 4 | 15 / 0 |
+| Haiku 5.5 | 14 | 16 (12) | 11 (8) | 6 | 14 / 1 |
+| Sonnet 5.5 | 17 | 21 (17) | 14 (11) | 6 | 10 / 0 |
+
+No run died with any runner. The workflows Qwen wrote are good enough
+that a stronger runner resolves 65% of the tasks with them, so in these
+two workflows the limit was the runner's fixes, not the plan.
+
+The workflow's own test is the best signal: with Sonnet, every resolved
+run had its own test fail before the patch and pass after, and 17 of the
+21 runs where that happened were resolved. The final gate as the writers
+built it is weaker: it failed 6 resolved runs in each of the Claude
+trials. The reasons have nothing to do with the fix: Django tests named by
+file path instead of a dotted label (the command collects nothing),
+module labels the runner cannot find, failures already present in the
+existing test files, and a reproduction test that was itself wrong. Going
+back after such a failure cannot help, which is why going back almost
+never ends in a passing gate even with Sonnet (0 of 10). A gate that
+accepts "the own test now passes and nothing that passed before fails"
+would have passed 21 Sonnet runs (17 resolved) instead of 14 (11).
+Scripts and rows: scratchpad `e17/` (Sonnet), `e18/` (Haiku).
+
+**Sixth trial: the compare step taught by example (2026-11-18).** Free
+Qwen-flash wrote and ran again, 10 workflows on the same 13 tasks. What
+changed since the fifth trial: the easy before-run checks above; a
+command gate's go-back summary names up to five failing tests and ends
+with the output's tail; the writer gets a passing draft back once if the
+check warned about it; and the stage guide's example gained a `baseline`
+stage (the existing tests on the unchanged code, keeping the failing
+names) and a `verify` stage that writes its gate file only when the new
+test passes and no test fails that passed before, leaving what went wrong
+in a notes list for the fix stage.
+
+All 10 writers copied the baseline-and-compare step (0 of 39 Qwen
+workflows in the earlier trials had one; Opus had one in 19 of 21
+without being shown). All 10 passed the before-run check, 4 on the first
+draft; none was left with a warning.
+
+| | fifth trial | sixth trial |
+|---|---:|---:|
+| resolved / 130 | 14 | 11 |
+| died | 46 | 41 |
+| runs that left a patch | 38 | 42 |
+| own test failed before, passes after (resolved) | 13 (10) | 14 (10) |
+| final gate passed (resolved) | 9 (8) | 14 (8) |
+| resolved, final gate failed | 6 | 3 |
+| went back / then passed the gate | 33 / 0 | 31 / 1 |
+
+The compare gate behaves as measured: it no longer fails resolved runs
+for reasons outside the fix (3, was 6), but it passes more unresolved
+ones (6 of 14), where the workflow's own test passes yet tests something
+other than what the issue needs. Better feedback did not make going back
+work: 1 of 31 runs passed its gate after going back. That matches the
+stronger-runner result: with Qwen running, the fix itself is the limit.
+The resolve rate did not move because most runs never reach a fix: 35
+stopped at the reproduction stage (no failing test written) and 41 died.
+
+The deaths: 10 (w09) left a stage body early with a bare `return`, which
+the runtime rejected as "returned NoneType" (now accepted: a bare `return`
+ends the body as reaching its end does, and the gate decides); 8 (w07)
+read `step.returned.outcome.stdout_tail`, which exists only when the failed
+stage's body returned a command (the guide implied it always does; the
+guide and `STONE_TYPED_WORKFLOWS.md` now say so); 13 were the runner's
+own mistakes (an `edit` whose old text is not in the file, a wrong file
+name); 7 were other writer mistakes (a test path joined onto a file path,
+a `raise` in a stage with no `on_fail`, `emit` called twice, a path
+outside the workspace); 2 were provider errors. A failed `edit` in the
+fix stage ends the run, because only the stage after it has `on_fail`;
+letting an error in a stage with `max_attempts` above 1 use up an attempt
+instead is open (the earlier decision sends an error only back along
+`on_fail`). Scripts and rows: scratchpad `e19/`.
 
 ## 6. Realistic Examples
 
@@ -1957,7 +2266,7 @@ keeping reference semantics.
 | L9 | Modules: `from lib import name` for pure Stone modules (top-level `def`, records, and constants only; no effects). Module-level values are deep-frozen (R5). | Adopt | Agent libraries without pasted bundles; pure modules hold no authority | Compiled prototypes and frozen constants can be cached per module |
 | L10 | `from typing import Literal`, `from pydantic import BaseModel` | Accept known names as no-ops; reject unknown names loudly | Absorbs strong Python priors (H-6) | None |
 | L11 | `match` statement | Defer | `isinstance` chains suffice. Rechecked after experiment 6 (11.6): the action loop stopped only on `kind == "done"` and treated two new action records as unknown; `isinstance(action, Done \| Upheld \| Revised)` already expresses the fix, and exhaustiveness over a union would not have flagged a loop that ignores members | — |
-| L12 | Static checking at admission: the cheap plan check (1.1) | Linear pass per program: ambient authority, unknown record fields, unknown capability methods, visibly wrong return types, bare `except`, `pass` handlers. **Done:** name and module linking, handler rules, unreachable-handler warnings, and workflow admission of field-typed stage inputs (`STONE_TYPED_WORKFLOWS.md`); `x["field"]` on a name that only ever holds a record (a record constructor, `model.ask(output=R)`, a host builtin that returns one record, an annotated parameter, a stage context or hook event) is rejected before the run with the attribute to write (2026-11-10, after experiment 6 crashed mid-run on `step["phase"]`). A type check before the run (2026-11-13, `stone_typecheck.rs`; `STONE_LANGUAGE.md`, "Type Check Before The Run") rejects a read of a name nothing defines, a field a record class does not have, a call to a program function or record class with missing, repeated, or unknown arguments, and an argument whose visible type the annotation does not accept. It matches names and declared types only: this is the whole of what Stone takes from Lean4Agent's check before the run, with no step conditions, goal declarations, or proofs, since a plan whose steps have uncertain outcomes cannot be proven, only wired correctly. **Proposed (2026-11-08, not decided):** one type vocabulary for stage findings and records, and a check that the final stage establishes the task's goal type (5.2); warn on an unchecked `run()` result and on a model loop that never reads `model.remaining`; report the assumptions a claim rests on. 0-CFA stays dropped (D-3). | Agents run many small commands; a model checking its own plan needs feedback before spending budget | Per-program cost stays linear; annotations are matched, not inferred |
+| L12 | Static checking at admission: the cheap plan check (1.1) | Linear pass per program: ambient authority, unknown record fields, unknown capability methods, visibly wrong return types, bare `except`, `pass` handlers. **Done:** name and module linking, handler rules, unreachable-handler warnings, and workflow admission of field-typed stage inputs (`STONE_TYPED_WORKFLOWS.md`); `x["field"]` on a name that only ever holds a record (a record constructor, `model.ask(output=R)`, a host builtin that returns one record, an annotated parameter, a stage context or hook event) is rejected before the run with the attribute to write (2026-11-10, after experiment 6 crashed mid-run on `step["phase"]`); since 2026-11-14 also on an item of a list that `search`, `find`, `ls`, or `ps` returns (`for m in search(...)`, `ms[0]`, a comprehension), the most common run-time death left in the second writer trial. A type check before the run (2026-11-13, `stone_typecheck.rs`; `STONE_LANGUAGE.md`, "Type Check Before The Run") rejects a read of a name nothing defines, a field a record class does not have, a call to a program function or record class with missing, repeated, or unknown arguments, and an argument whose visible type the annotation does not accept. It matches names and declared types only: this is the whole of what Stone takes from Lean4Agent's check before the run, with no step conditions, goal declarations, or proofs, since a plan whose steps have uncertain outcomes cannot be proven, only wired correctly. **Proposed (2026-11-08, not decided):** one type vocabulary for stage findings and records, and a check that the final stage establishes the task's goal type (5.2); warn on an unchecked `run()` result and on a model loop that never reads `model.remaining`; report the assumptions a claim rests on. 0-CFA stays dropped (D-3). | Agents run many small commands; a model checking its own plan needs feedback before spending budget | Per-program cost stays linear; annotations are matched, not inferred |
 | L13 | Effects as internal handlers (record, replay, mock, approval); hooks become one handler kind | Adopt, no user syntax | Replay and durable loops without new constructs | Effect calls are already off the hot path |
 | L14 | Syscall contracts: Gateway-owned effect signatures for every syscall; models declare only tier-3 effects of `Exec` (`effects=`); `expect=` optional on any syscall | Adopt (R25a-R25c, R26; D-1) | Safeguards each syscall and gives checked feedback with the fewest declarations | Checks run on syscalls only; tier-1 diff cost per command is one diff (Section 12) |
 | L15 | `ExpectationFailed` and `UndeclaredEffect` are `ToolError` subclasses carrying the full result | Adopt (R12) | Loud by default, recoverable, one handler in loops | None |
