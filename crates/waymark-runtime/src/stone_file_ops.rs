@@ -133,6 +133,12 @@ pub(crate) fn stat_record(path: &Path, follow_symlinks: bool) -> Result<Value, S
     Ok(file_stat_record(stat, Span::unknown()))
 }
 
+/// Whether anything (file, directory, link) is at `path`; a missing path is
+/// `false`, other errors (permission, Gateway failures) still raise.
+pub(crate) fn path_exists(path: &Path) -> Result<bool, ShellError> {
+    Ok(stone_file_adapter().stat_optional(path, false)?.is_some())
+}
+
 pub(crate) fn file_nonempty_probe(path: &Path) -> Result<Option<u64>, ShellError> {
     Ok(file_regular_probe(path)?.filter(|size| *size > 0))
 }

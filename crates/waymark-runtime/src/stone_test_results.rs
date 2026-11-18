@@ -65,10 +65,42 @@ fn count_pairs(text: &str) -> Vec<(i64, String)> {
 
 const PYTEST_STATUSES: &[&str] = &["PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL", "XPASS"];
 
+/// `==== FAILURES ====` and the like: a section pytest prints after the
+/// progress lines. Captured output (pytest's own tests run pytest inside a
+/// test and print what it said) only appears inside these sections.
+fn pytest_section_header(text: &str) -> Option<&str> {
+    if !(text.starts_with('=') && text.ends_with('=')) {
+        return None;
+    }
+    let title = text.trim_matches(|c: char| c == '=' || c.is_whitespace());
+    ["FAILURES", "ERRORS", "PASSES", "warnings summary", "short test summary info"]
+        .into_iter()
+        .find(|known| title == *known)
+}
+
 fn parse_pytest(output: &str) -> TestOutcomes {
     let mut outcomes = TestOutcomes::default();
-    for line in output.lines() {
+    let lines: Vec<&str> = output.lines().collect();
+    // Test names are read from the run's own progress lines (before its
+    // first section) and from its last short summary, not from captured
+    // output in between, which may hold another pytest run's lines.
+    let first_section = lines
+        .iter()
+        .position(|line| pytest_section_header(line.trim()).is_some())
+        .unwrap_or(lines.len());
+    let last_summary = lines
+        .iter()
+        .rposition(|line| pytest_section_header(line.trim()) == Some("short test summary info"))
+        .unwrap_or(lines.len());
+    for (index, line) in lines.iter().enumerate() {
         let text = line.trim();
+        let names_here = index < first_section || index > last_summary;
+        if !names_here {
+            if let Some(counts) = pytest_summary(text) {
+                apply_pytest_counts(&mut outcomes, counts);
+            }
+            continue;
+        }
         // Short summary (`-rA`, or the default `-rfE`): `FAILED id - message`.
         if let Some((status, rest)) = text.split_once(' ') {
             if PYTEST_STATUSES.contains(&status) && status != "SKIPPED" {
@@ -95,23 +127,28 @@ fn parse_pytest(output: &str) -> TestOutcomes {
             }
         }
         if let Some(counts) = pytest_summary(text) {
-            outcomes.complete = true;
-            outcomes.passed = 0;
-            outcomes.failed = 0;
-            outcomes.skipped = 0;
-            outcomes.xfailed = 0;
-            for (number, label) in counts {
-                match label.as_str() {
-                    "passed" | "xpassed" => outcomes.passed += number,
-                    "failed" | "error" | "errors" => outcomes.failed += number,
-                    "skipped" => outcomes.skipped += number,
-                    "xfailed" => outcomes.xfailed += number,
-                    _ => {}
-                }
-            }
+            apply_pytest_counts(&mut outcomes, counts);
         }
     }
     outcomes
+}
+
+/// The run's counts are those of the last summary line seen.
+fn apply_pytest_counts(outcomes: &mut TestOutcomes, counts: Vec<(i64, String)>) {
+    outcomes.complete = true;
+    outcomes.passed = 0;
+    outcomes.failed = 0;
+    outcomes.skipped = 0;
+    outcomes.xfailed = 0;
+    for (number, label) in counts {
+        match label.as_str() {
+            "passed" | "xpassed" => outcomes.passed += number,
+            "failed" | "error" | "errors" => outcomes.failed += number,
+            "skipped" => outcomes.skipped += number,
+            "xfailed" => outcomes.xfailed += number,
+            _ => {}
+        }
+    }
 }
 
 fn record_pytest(outcomes: &mut TestOutcomes, status: &str, id: &str) {
@@ -353,6 +390,27 @@ FAILED ../tmp/test_zz.py::test_p[2] - assert 2 == 1
         let none = parse("pytest", "no tests ran in 0.01s\n");
         assert!(none.complete);
         assert_eq!(none.passed + none.failed, 0);
+    }
+
+    #[test]
+    fn names_in_captured_output_of_an_inner_pytest_run_are_not_read() {
+        // pytest's own tests run pytest and print its output under PASSES.
+        let output = "\
+testing/test_x.py::test_outer PASSED [100%]
+==================================== PASSES ====================================
+__________________________________ test_outer __________________________________
+----------------------------- Captured stdout call -----------------------------
+FAILED test_capturing.py::test_capturing - boom
+========================= 1 failed in 0.02s =========================
+=========================== short test summary info ============================
+PASSED testing/test_x.py::test_outer
+============================== 1 passed in 0.10s ===============================
+";
+        let outcomes = parse("pytest", output);
+        assert!(outcomes.complete);
+        assert_eq!(outcomes.passed_tests, vec!["testing/test_x.py::test_outer".to_string()]);
+        assert!(outcomes.failed_tests.is_empty(), "{:?}", outcomes.failed_tests);
+        assert_eq!((outcomes.passed, outcomes.failed), (1, 0));
     }
 
     #[test]

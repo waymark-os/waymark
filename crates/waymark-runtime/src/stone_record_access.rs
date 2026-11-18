@@ -17,7 +17,16 @@
 //! - a parameter annotated with a record (`def f(plan: Plan)`);
 //! - the first parameter of a function the program hands to the host as a
 //!   callback that receives a record (`workflow_stage(evidence=f)` gives `f` a
-//!   `StageContext`; `transition_hooks(pre=f)` gives a `TransitionEvent`).
+//!   `StageContext`; `transition_hooks(pre=f)` gives a `TransitionEvent`);
+//! - an item of a list of records: `xs[i]`, or the variable of a `for` loop
+//!   or comprehension over the list.
+//!
+//! A value is known to be a list of records of one type when it is the
+//! result of a host builtin that returns one (`search` gives `SearchMatch`
+//! items, `find` `FindResult`, `ls` `DirEntry`, `ps` `ProcessInfo`), a slice
+//! of such a list, `sorted(xs)` or `list(xs)` of one, or a variable whose
+//! every assignment in its scope is one of these. A variable is followed
+//! through one other variable (`ms = search(...)` then `for m in ms:`).
 //!
 //! Any other binding of the name (a loop variable, an `except ... as`, an
 //! unpacking, another assignment) makes it unknown, so the check never
@@ -36,9 +45,28 @@ use crate::stone_ast::{AssignTarget, ComprehensionClause, Expr, FormattedStringP
 /// only for a result the runtime returned.
 pub(crate) const HOST_RECORD_TYPES: &[&str] = &[
     "RunResult", "TestRun", "FileStat", "DirEntry", "ProcessInfo", "SystemInfo", "SearchMatch",
-    "Daemon", "WorkflowReport", "StageReport", "StageContext", "TransitionEvent", "Finding",
+    "FindResult", "Daemon", "WorkflowReport", "StageReport", "StageContext", "TransitionEvent", "Finding",
     "FindingSpec", "Probe", "StageOutput", "Snapshot", "TreeDiff", "Message",
 ];
+
+/// The fields of host records that one builder makes, so a misspelled field
+/// can be caught before the run. Records whose fields vary with how they
+/// were made (a command result has extra fields after a failure, a timeout,
+/// or a daemon start) are left out.
+pub(crate) fn host_record_fields(ty: &str) -> Option<&'static [&'static str]> {
+    Some(match ty {
+        "TestRun" => &[
+            "ok", "runner", "command", "exit_code", "timed_out", "complete", "passed", "failed",
+            "skipped", "xfailed", "passed_tests", "failed_tests", "skipped_tests", "problem",
+            "output", "files", "rests_on", "seq",
+        ],
+        "FileStat" => &[
+            "path", "type", "is_file", "is_dir", "is_symlink", "readonly", "size", "modified_ms",
+            "accessed_ms", "created_ms", "rests_on", "seq",
+        ],
+        _ => return None,
+    })
+}
 
 pub(crate) fn host_record_result(builtin: &str) -> Option<&'static str> {
     Some(match builtin {
@@ -64,10 +92,39 @@ fn callback_record(builtin: &str, keyword: &str) -> Option<&'static str> {
     }
 }
 
+/// Host builtins whose result is a list of records of one type, with the
+/// type's name.
+fn host_record_list(builtin: &str) -> Option<&'static str> {
+    Some(match builtin {
+        "search" => "SearchMatch",
+        "find" => "FindResult",
+        "ls" | "list_dir" => "DirEntry",
+        "ps" | "process_list" => "ProcessInfo",
+        _ => return None,
+    })
+}
+
 #[derive(Clone)]
 struct Known {
     ty: String,
     origin: String,
+    /// The value is a list whose items are records of type `ty`.
+    list: bool,
+}
+
+impl Known {
+    fn record(ty: impl Into<String>, origin: String) -> Known {
+        Known {
+            ty: ty.into(),
+            origin,
+            list: false,
+        }
+    }
+
+    /// One item of this list.
+    fn item(&self, how: &str) -> Option<Known> {
+        self.list.then(|| Known::record(self.ty.clone(), format!("{how}, and {}", self.origin)))
+    }
 }
 
 type Env = HashMap<String, Known>;
@@ -144,27 +201,11 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
     let mut callbacks = HashMap::new();
     find_callbacks(statements, &mut callbacks);
 
-    // Every binding in this scope: Some(record) or None (unknown).
-    let mut bindings: HashMap<String, Vec<Option<Known>>> = HashMap::new();
-    collect_bindings(statements, types, &mut bindings);
-
-    let mut env = outer.clone();
-    for name in bindings.keys() {
-        env.remove(name);
-    }
-    for (name, known) in params {
-        if bindings.contains_key(&name) {
-            continue;
-        }
-        env.insert(name, known);
-    }
-    for (name, sources) in &bindings {
-        if let [Some(first), rest @ ..] = sources.as_slice() {
-            if rest.iter().all(Option::is_some) {
-                env.insert(name.clone(), first.clone());
-            }
-        }
-    }
+    // Every binding in this scope: Some(record) or None (unknown). The
+    // second pass sees what the first learned, so a variable can be followed
+    // through another one (`ms = search(...)`, then `for m in ms:`).
+    let mut env = scope_env(statements, outer, &params, &Env::new(), types);
+    env = scope_env(statements, outer, &params, &env, types);
 
     check_statements(statements, &env, types)?;
 
@@ -175,10 +216,10 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
                 if let Some(ty) = callbacks.get(&function.name) {
                     function_params.insert(
                         param.name.clone(),
-                        Known {
-                            ty: (*ty).to_string(),
-                            origin: format!("the host passes one to `{}` as its first argument", function.name),
-                        },
+                        Known::record(
+                            *ty,
+                            format!("the host passes one to `{}` as its first argument", function.name),
+                        ),
                     );
                     continue;
                 }
@@ -187,10 +228,7 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
                 if types.is_record_type(ty) {
                     function_params.insert(
                         param.name.clone(),
-                        Known {
-                            ty: ty.clone(),
-                            origin: format!("its annotation says `{}: {ty}`", param.name),
-                        },
+                        Known::record(ty.clone(), format!("its annotation says `{}: {ty}`", param.name)),
                     );
                 }
             }
@@ -202,6 +240,35 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
         check_block(&function.body, &inner_outer, function_params, types)?;
     }
     Ok(())
+}
+
+/// What this scope's variables are known to hold. `known` is what an
+/// earlier pass learned about them.
+fn scope_env(statements: &[Stmt], outer: &Env, params: &Env, known: &Env, types: &Types) -> Env {
+    let mut bindings: HashMap<String, Vec<Option<Known>>> = HashMap::new();
+    collect_bindings(statements, types, known, &mut bindings);
+
+    let mut env = outer.clone();
+    for name in bindings.keys() {
+        env.remove(name);
+    }
+    for (name, known) in params {
+        if bindings.contains_key(name) {
+            continue;
+        }
+        env.insert(name.clone(), known.clone());
+    }
+    for (name, sources) in &bindings {
+        if let [Some(first), rest @ ..] = sources.as_slice() {
+            if rest
+                .iter()
+                .all(|other| other.as_ref().is_some_and(|other| other.ty == first.ty && other.list == first.list))
+            {
+                env.insert(name.clone(), first.clone());
+            }
+        }
+    }
+    env
 }
 
 /// The functions defined in this scope (not inside nested functions), and
@@ -260,7 +327,12 @@ fn find_callbacks_in_expr(expr: &Expr, callbacks: &mut HashMap<String, &'static 
     for_each_child(expr, &mut |child, _| find_callbacks_in_expr(child, callbacks));
 }
 
-fn collect_bindings(statements: &[Stmt], types: &Types, bindings: &mut HashMap<String, Vec<Option<Known>>>) {
+fn collect_bindings(
+    statements: &[Stmt],
+    types: &Types,
+    known: &Env,
+    bindings: &mut HashMap<String, Vec<Option<Known>>>,
+) {
     walk_scope(statements, &mut |statement| {
         let mut bind = |name: &str, known: Option<Known>| {
             bindings.entry(name.to_string()).or_default().push(known);
@@ -269,15 +341,15 @@ fn collect_bindings(statements: &[Stmt], types: &Types, bindings: &mut HashMap<S
             Stmt::Assign {
                 target: AssignTarget::Name(name),
                 value,
-            } => bind(name, record_source(value, types)),
+            } => bind(name, record_source(value, known, types)),
             Stmt::Assign { target, .. } | Stmt::AugAssign { target, .. } => {
                 for name in target_names(target) {
                     bind(&name, None);
                 }
             }
-            Stmt::For { targets, .. } => {
-                for name in targets {
-                    bind(name, None);
+            Stmt::For { targets, iter, .. } => {
+                for (name, item) in loop_targets(targets, iter, known, types) {
+                    bind(name, item);
                 }
             }
             Stmt::With {
@@ -310,27 +382,61 @@ fn target_names(target: &AssignTarget) -> Vec<String> {
     }
 }
 
-/// The record an expression is known to produce, if any.
-fn record_source(expr: &Expr, types: &Types) -> Option<Known> {
+/// The record, or list of records, an expression is known to produce, if
+/// any. `env` is what the enclosing scopes know about variables.
+fn record_source(expr: &Expr, env: &Env, types: &Types) -> Option<Known> {
     match expr {
-        Expr::Call(call) if types.records.contains(&call.name) => Some(Known {
-            ty: call.name.clone(),
-            origin: format!("it is built by `{}(...)`", call.name),
-        }),
-        Expr::Call(call) => host_record_result(&call.name).map(|ty| Known {
-            ty: ty.to_string(),
-            origin: format!("`{}()` returns one", call.name),
-        }),
+        Expr::Name(name) => env.get(name).cloned(),
+        Expr::Call(call) if types.records.contains(&call.name) => Some(Known::record(
+            call.name.clone(),
+            format!("it is built by `{}(...)`", call.name),
+        )),
+        // `sorted(xs)` and `list(xs)` keep the items.
+        Expr::Call(call) if matches!(call.name.as_str(), "sorted" | "list") => {
+            let known = record_source(call.positional.first()?, env, types)?;
+            known.list.then_some(known)
+        }
+        Expr::Call(call) => {
+            if let Some(ty) = host_record_list(&call.name) {
+                return Some(Known {
+                    ty: ty.to_string(),
+                    origin: format!("`{}()` returns a list of {ty} records", call.name),
+                    list: true,
+                });
+            }
+            host_record_result(&call.name).map(|ty| Known::record(ty, format!("`{}()` returns one", call.name)))
+        }
+        Expr::Subscript { value, index } => {
+            let known = record_source(value, env, types)?;
+            match index.as_ref() {
+                Expr::Slice { .. } => known.list.then_some(known),
+                Expr::String(_) => None,
+                _ => known.item("it is an item of a list"),
+            }
+        }
         Expr::MethodCall { method, named, .. } if method == "ask" => {
             named.iter().find_map(|(keyword, value)| match (keyword.as_str(), value) {
-                ("output", Expr::Name(ty)) if types.is_record_type(ty) => Some(Known {
-                    ty: ty.clone(),
-                    origin: format!("`.ask(output={ty})` returns one"),
-                }),
+                ("output", Expr::Name(ty)) if types.is_record_type(ty) => Some(Known::record(
+                    ty.clone(),
+                    format!("`.ask(output={ty})` returns one"),
+                )),
                 _ => None,
             })
         }
         _ => None,
+    }
+}
+
+/// What each variable of `for x in iter` (or `for i, x in enumerate(iter)`)
+/// holds: an item when `iter` is a list of records, otherwise unknown.
+fn loop_targets<'a>(targets: &'a [String], iter: &Expr, env: &Env, types: &Types) -> Vec<(&'a str, Option<Known>)> {
+    let item = |list: &Expr| record_source(list, env, types)?.item("it is an item of a list it loops over");
+    match (targets, iter) {
+        ([name], _) => vec![(name.as_str(), item(iter))],
+        ([index, name], Expr::Call(call)) if call.name == "enumerate" && call.positional.len() == 1 => {
+            vec![(index.as_str(), None), (name.as_str(), item(&call.positional[0]))]
+        }
+        _ => targets.iter().map(|name| (name.as_str(), None)).collect(),
     }
 }
 
@@ -380,7 +486,7 @@ fn check_target(target: &AssignTarget, env: &Env, types: &Types) -> Result<(), S
         AssignTarget::Subscript { value, index } => {
             if let (AssignTarget::Name(name), Expr::String(field)) = (value.as_ref(), index) {
                 if let Some(known) = env.get(name) {
-                    return Err(subscript_error(name, field, known));
+                    return Err(subscript_error(&Expr::Name(name.clone()), field, known));
                 }
             }
             check_target(value, env, types)?;
@@ -399,21 +505,22 @@ fn check_target(target: &AssignTarget, env: &Env, types: &Types) -> Result<(), S
 }
 
 fn check_expr(expr: &Expr, env: &Env, types: &Types) -> Result<(), ShellError> {
-    if let Expr::Subscript { value, index } = expr {
-        if let Expr::String(field) = index.as_ref() {
-            match value.as_ref() {
-                Expr::Name(name) => {
-                    if let Some(known) = env.get(name) {
-                        return Err(subscript_error(name, field, known));
-                    }
-                }
-                other => {
-                    if let Some(known) = record_source(other, types) {
-                        return Err(subscript_error("the result", field, &known));
-                    }
+    match expr {
+        Expr::Subscript { value, index } => {
+            if let Expr::String(field) = index.as_ref() {
+                let known = record_source(value, env, types).filter(|known| !known.list);
+                if let Some(known) = known {
+                    return Err(subscript_error(value, field, &known));
                 }
             }
         }
+        Expr::ListComprehension { elt, clauses } | Expr::Generator { elt, clauses } => {
+            return check_comprehension(&[elt], clauses, env, types);
+        }
+        Expr::DictComprehension { key, value, clauses } => {
+            return check_comprehension(&[key, value], clauses, env, types);
+        }
+        _ => {}
     }
     let mut result = Ok(());
     for_each_child(expr, &mut |child, shadowed| {
@@ -433,9 +540,59 @@ fn check_expr(expr: &Expr, env: &Env, types: &Types) -> Result<(), ShellError> {
     result
 }
 
-fn subscript_error(name: &str, field: &str, known: &Known) -> ShellError {
-    let shown = if name == "the result" { "value".to_string() } else { name.to_string() };
-    let subject = if name == "the result" { "the call".to_string() } else { format!("`{name}`") };
+/// A comprehension: each clause's variable holds an item when the clause
+/// loops over a list of records.
+fn check_comprehension(
+    results: &[&Expr],
+    clauses: &[ComprehensionClause],
+    env: &Env,
+    types: &Types,
+) -> Result<(), ShellError> {
+    let mut inner = env.clone();
+    for clause in clauses {
+        check_expr(&clause.iter, &inner, types)?;
+        let targets = loop_targets(&clause.targets, &clause.iter, &inner, types);
+        for (name, item) in targets {
+            match item {
+                Some(item) => inner.insert(name.to_string(), item),
+                None => inner.remove(name),
+            };
+        }
+        for filter in &clause.filters {
+            check_expr(filter, &inner, types)?;
+        }
+    }
+    for result in results {
+        check_expr(result, &inner, types)?;
+    }
+    Ok(())
+}
+
+/// `value` written back, when it is a variable or an item of one.
+fn shown_subject(value: &Expr) -> Option<String> {
+    match value {
+        Expr::Name(name) => Some(name.clone()),
+        Expr::Subscript { value, index } => {
+            let index = match index.as_ref() {
+                Expr::Int(number) => number.to_string(),
+                Expr::Neg(inner) => match inner.as_ref() {
+                    Expr::Int(number) => format!("-{number}"),
+                    _ => return None,
+                },
+                Expr::Name(name) => name.clone(),
+                _ => return None,
+            };
+            Some(format!("{}[{index}]", shown_subject(value)?))
+        }
+        _ => None,
+    }
+}
+
+fn subscript_error(value: &Expr, field: &str, known: &Known) -> ShellError {
+    let (shown, subject) = match shown_subject(value) {
+        Some(shown) => (shown.clone(), format!("`{shown}`")),
+        None => ("value".to_string(), "the call".to_string()),
+    };
     ShellError::Generic(
         GenericError::new_internal(
             "Stone admission error",
@@ -628,6 +785,39 @@ mod tests {
         for (source, needle) in rejected {
             let error = check(source).expect_err(source);
             assert!(error.contains("stone_admission_error") && error.contains(needle), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn subscripting_an_item_of_a_host_record_list_is_rejected_before_the_run() {
+        let rejected = [
+            ("for m in search(\".\", \"x\"):\n    emit(m[\"path\"])", "write `m.path`"),
+            ("ms = search(\".\", \"x\")\nemit([m[\"path\"] for m in ms])", "SearchMatch"),
+            ("ms = search(\".\", \"x\")\nemit(ms[0][\"line\"])", "write `ms[0].line`"),
+            ("emit(find(\".\", \"*.py\")[0][\"path\"])", "FindResult"),
+            ("fs = find(\".\", \"*.py\")\nfor i, f in enumerate(fs[:3]):\n    emit(f[\"path\"])", "write `f.path`"),
+            ("def g():\n    hits = sorted(search(\".\", \"x\"), key=lambda m: m.line)\n    return hits[-1][\"text\"]", "write `hits[-1].text`"),
+            ("emit({e[\"name\"]: 1 for e in ls(\".\") if e.is_file})", "DirEntry"),
+            ("ms = search(\".\", \"x\")\ndef g():\n    for m in ms:\n        return m[\"path\"]", "write `m.path`"),
+        ];
+        for (source, needle) in rejected {
+            let error = check(source).expect_err(source);
+            assert!(error.contains("stone_admission_error") && error.contains(needle), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn items_that_may_be_dicts_are_left_alone() {
+        let accepted = [
+            "ms = search(\".\", \"x\")\nemit([m.path for m in ms])",
+            "ms = search(\".\", \"x\")\nms = [{\"path\": 1}]\nemit(ms[0][\"path\"])",
+            "for m in search(\".\", \"x\"):\n    emit(m.path)\nm = {\"path\": 1}\nemit(m[\"path\"])",
+            "rows = [{\"path\": 1}]\nemit([m[\"path\"] for m in rows])",
+            "ms = search(\".\", \"x\")\nemit([m[\"path\"] for m in [{\"path\": 1}]])",
+            "for k, v in search(\".\", \"x\"):\n    emit(v[\"path\"])",
+        ];
+        for source in accepted {
+            check(source).unwrap_or_else(|error| panic!("{source}: {error}"));
         }
     }
 

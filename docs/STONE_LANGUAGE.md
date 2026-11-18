@@ -1001,7 +1001,7 @@ failure code.
 
 ### Type Check Before The Run
 
-Before any statement runs, one pass over the program rejects five kinds of
+Before any statement runs, one pass over the program rejects seven kinds of
 mistake in how its steps are wired together. Each is a line that is certain
 to fail when it runs; the check reports it first, so no command or model
 call is spent reaching it. The error is a `stone_admission_error` that names
@@ -1030,8 +1030,12 @@ shape = {"snippets": list[str], "count": int}  # 5: `list` and `int` are types, 
    pass it in.
 2. **Unknown field.** `x.field`, read or assigned, where `x` is known to
    hold a record of a class the program defines and the class has no such
-   field. For a union of records the field must be in no member. The fields
-   of host results (`RunResult`, ...) are checked when the line runs.
+   field. For a union of records the field must be in no member. The
+   fields of a test run (`run_tests(...)`) and of a file's `stat(...)` are
+   checked the same way (`t.error_count` is rejected; failures and errors
+   are both counted in `t.failed`). The fields of other host results
+   (`RunResult`, ...), which depend on how the command ended, are checked
+   when the line runs.
 3. **Call shape.** A call to one of the program's own functions or record
    classes (including a function imported from a module) with too many
    positional arguments, an unknown keyword or field, the same argument
@@ -1049,6 +1053,31 @@ shape = {"snippets": list[str], "count": int}  # 5: `list` and `int` are types, 
    In the same way `.ask(output={"path": str})` is rejected: `output=` takes
    a type, not a dict of field types, and the error writes out the record
    class to declare instead.
+6. **`%` on a string.** `"... %s ..." % kind` where the left side is
+   visibly a string (a literal, an f-string, or a field declared `str`).
+   Stone has no `%` formatting of strings; write an f-string,
+   `f"... {kind} ..."`. `%` on numbers is the remainder, as in Python.
+7. **A host record compared with None.** `stat(path) is not None`,
+   `run(cmd) == None`, and the like, where the value is visibly a record a
+   host builtin returns. Such a builtin returns its record or raises, so
+   the comparison cannot say what it was written to say. To test whether a
+   path exists, write `exists(path)`; for a command, read `result.ok` or
+   `result.exit_code`.
+
+The same pass rejects `x["field"]` where `x` is known to hold a record:
+records are read with attributes (`x.field`), and the error names the
+attribute to write. Besides the record sources listed below, an item of a
+list that `search()` (`SearchMatch`), `find()` (`FindResult`), `ls()`
+(`DirEntry`), or `ps()` (`ProcessInfo`) returns counts: `ms[0]`, the
+variable of `for m in ms:` or `for i, m in enumerate(ms):`, and the variable
+of a comprehension over `ms`, where `ms` is the call itself, a slice of it,
+`sorted(...)` or `list(...)` of it, or a variable only ever assigned one of
+these.
+
+```python
+for m in search("src", "def parse"):
+    paths.append(m["path"])   # rejected: write `m.path`
+```
 
 The check matches names and declared types and infers nothing else. A
 value's type is visible only when it is:
@@ -1183,6 +1212,8 @@ says so with `result.effects.enforced == False`.
   evidence-gated stages in order, going back or skipping where a stage
   declares `on_fail` or `when`, and return a compact structured report.
 - `read_text(path)`, `write_text(path, text)`: text file I/O.
+- `exists(path)`: whether a file or directory is there (`True` or
+  `False`; a missing path does not raise, unlike `stat(path)`).
 - `read_json(path)`, `write_json(path, value)`: JSON file I/O.
 - `read_jsonl(path)`, `write_jsonl(path, rows)`: JSONL file I/O.
 - `read_csv(path)`: headered CSV records, including multiline quoted fields.

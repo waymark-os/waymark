@@ -115,7 +115,10 @@ characters and at most 16 non-empty string references of at most 256
 characters each. A satisfied result requires at least one reference.
 
 The workflow runner does not hide callback errors, silently retry exceptions,
-or infer success from `ok=true`. Recursive `workflow_run` calls are rejected in
+or infer success from `ok=true`. An error raised by a stage's action is
+either a failure of that stage, when the stage declares `on_fail` (see
+"Going Back And Conditions"), or the end of the program, naming the stage
+and what was raised. Recursive `workflow_run` calls are rejected in
 this first slice.
 
 ## Going Back And Conditions
@@ -128,8 +131,9 @@ Inside a `stage` block's body, `step` is the stage context, the same record
 an `@stage` function receives as its argument: `step.stage_outputs`,
 `step.returned`, `step.attempt`, and so on. A body that ends with
 `return run([...])` hands that command's result to the stage's evidence, so
-`ensure command_succeeded([...])` can see it; a body that falls off the end
-reports a plain successful action.
+`ensure command_succeeded([...])` can see it; a body that falls off the end,
+or leaves early with a bare `return`, reports a plain successful action (the
+gate still decides whether the stage is done).
 
 An `ensure` line is the stage's gate, not a statement in the body. It is
 written once, at the stage body's indentation, and its expression is
@@ -153,6 +157,11 @@ workflow check_fix:
         return run(["python", "-m", "pytest", "-q"] + tests)
         ensure command_succeeded()
 ```
+
+A body may return a `run_tests(...)` record instead: the gate then holds
+only when the test run is `ok` (the runner's summary was found, at least
+one test passed, and none failed), so a command that exits with 0 without
+running any test does not pass it.
 
 The form with no command is for a stage whose body is plain code. It is
 rejected before the run on an `agent_loop()` stage, where the gate is
@@ -218,8 +227,15 @@ the earlier stage `fix` and runs forward from there again.
   failed would otherwise skip it.
 - Its context has `step.returned`: `failed_stage`, `returned_to`, `round`,
   `max_returns`, the failed evidence `summary`, and the failed stage's last
-  `outcome`. For every other stage `step.returned` is `None`. The standard
-  `agent_loop` puts it in the model request.
+  `outcome`. The outcome's fields depend on what the failed stage's body
+  returned: a command result has `exit_code`, `stdout_tail` and
+  `stderr_tail`, but a body that returned nothing has only `ok` and `kind`.
+  For every other stage `step.returned` is `None`. The standard
+  `agent_loop` puts it in the model request. When the failed gate was
+  `command_succeeded`, the summary also names up to five failing tests and
+  ends with the last few hundred characters of the output (a test run's
+  output, or a command's stderr), so a stage that only passes
+  `step.returned.summary` on to the model still shows it what failed.
 - It starts from the findings it recorded last time and may revise them.
 - A stage whose `inputs` name a stage that ran again also takes at least
   one action. Any other stage in between keeps the usual rule and is
@@ -229,6 +245,14 @@ the earlier stage `fix` and runs forward from there again.
   stage that declares `on_fail` and is never reset in a run. When it is
   used up the workflow ends failed at that stage, as it would without
   `on_fail`.
+- An error the stage's body raises (its own `raise`, a failed `edit`, a
+  missing file, a mistake in its code) is a failure of the stage too: no
+  further attempt is made, and the workflow goes back. The summary says
+  `the stage body raised ValueError: ...` and `step.returned.outcome` is
+  the error record (`type`, `message`, ...). When the returns are used up
+  the workflow ends failed at that stage and `workflow_run` returns the
+  report; the program keeps going. A stage without `on_fail` lets the
+  error end the program, as before.
 
 **`when=f`.** `f(step)` is called each time the stage is reached, before
 its first evidence check. It must return `True` or `False`. On `False` the
@@ -255,9 +279,27 @@ built otherwise:
   another kind;
 - `command_succeeded()` with no command on an `agent_loop()` stage, or on a
   stage whose body never returns a value.
+- a stage whose gate only checks files that an earlier stage's gate
+  already checks (`ensure file_nonempty("/testbed/.scratch/setup.txt")` in
+  both `setup` and `emit_patch`). Once the earlier stage is done the file is
+  there, so the later stage's gate already holds when it is reached and its
+  body never runs. This one is checked only where the source states the
+  paths without calls (literals, names, `+`, f-strings); an earlier stage
+  with `when=` does not count, since it may be skipped.
+- `decision_recorded(...)` as the gate of a stage whose body is plain code
+  and returns nothing: only a stage where the model acts (`agent_loop()`)
+  or a body that returns its own decision record can satisfy it. Gate such
+  a stage on a file its body writes.
+- an `@stage(...)` function whose body returns nothing. Its action must
+  return a record with a boolean `ok` (`return run(cmd)`); a stage in a
+  `workflow` block needs no return, since the block adds one.
 
-A stage that takes input from a stage with `when=` is reported as a
-warning; the program still runs.
+Two things are reported as warnings; the program still runs:
+
+- a stage that takes input from a stage with `when=`;
+- a workflow the program declares but never runs (no `workflow_run(...)`
+  or `run name` anywhere). It is not an error, because a later call in the
+  same session may run it.
 
 ## Stage-Scoped Repair
 

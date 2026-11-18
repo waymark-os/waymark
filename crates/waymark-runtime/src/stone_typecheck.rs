@@ -21,6 +21,11 @@
 //!    a value is expected, as in `{"path": str}` or `type(x) == str`, and a
 //!    dict given as `output=` of `.ask()`. The runtime has no value for a
 //!    type name.
+//! 6. **`%` on a string.** `"...%s..." % x` where the left side is visibly a
+//!    string; Stone has no `%` formatting, so the line always stops.
+//! 7. **A host record compared with None.** `stat(p) is not None` and the
+//!    like: a host builtin returns its record or raises, so the comparison
+//!    never says what it was written to say (for `stat`, `exists(p)` does).
 //!
 //! The pass matches names and declared types and infers nothing else. A
 //! value's type is visible only when it is:
@@ -51,14 +56,16 @@ use std::collections::{HashMap, HashSet};
 use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
 use crate::stone_ast::{
-    at_statement, locate_in, AssignTarget, Block, Call, Expr, FunctionDef, ImportKind,
+    at_statement, locate_in, AssignTarget, Block, Call, CompareOp, Expr, FunctionDef, ImportKind,
     LiteralValue, Program, RecordDef, Stmt, StoneType, TypeExpr,
 };
 use crate::stone_errors::{
     is_builtin_error_type, is_host_only_error_type, rejected_error_type_message,
 };
 use crate::stone_eval::stone_builtin_names;
-use crate::stone_record_access::{for_each_child, host_record_result, HOST_RECORD_TYPES};
+use crate::stone_record_access::{
+    for_each_child, host_record_fields, host_record_result, HOST_RECORD_TYPES,
+};
 
 /// Names that are always readable and that no statement binds: type names,
 /// the model, and the JSON spellings of True, False, and None.
@@ -831,8 +838,34 @@ impl<'a> Checker<'a> {
                     return Err(dict_as_output(fields));
                 }
             }
-            // `type(x) == str`: the comparison reads `str` as a value.
-            Expr::Compare { left, comparators, .. } => {
+            // `"%s" % x`: Stone strings have no `%` formatting.
+            Expr::Mod { left, .. }
+                if self.known(left, env).is_some_and(|known| known.kind == Kind::Str) =>
+            {
+                return Err(type_error(
+                    "This line uses `%` on a string (`\"...%s...\" % x`). Stone has no `%` formatting of strings, so the program would stop here when the line runs. Write an f-string instead: f\"... {x} ...\"".to_string(),
+                ));
+            }
+            Expr::Compare { left, ops, comparators } => {
+                // `stat(p) is not None`: a host record is never None.
+                if let ([op], [right]) = (ops.as_slice(), comparators.as_slice()) {
+                    let other = match (left.as_ref(), right) {
+                        (Expr::None, other) | (other, Expr::None) => Some(other),
+                        _ => None,
+                    };
+                    if let (
+                        CompareOp::Is | CompareOp::IsNot | CompareOp::Eq | CompareOp::NotEq,
+                        Some(other),
+                    ) = (op, other)
+                    {
+                        if let Some(Known { kind: Kind::Record(ty), .. }) = self.known(other, env) {
+                            if HOST_RECORD_TYPES.contains(&ty.as_str()) {
+                                return Err(never_none(other, &ty));
+                            }
+                        }
+                    }
+                }
+                // `type(x) == str`: the comparison reads `str` as a value.
                 let compared_type = std::iter::once(left.as_ref())
                     .chain(comparators)
                     .find_map(|side| match side {
@@ -959,8 +992,8 @@ impl<'a> Checker<'a> {
     }
 
     /// `shown.attr` on a value known to be a record: the class must declare
-    /// the field. Host results are not checked (their fields are not
-    /// declared in the program).
+    /// the field. A host result is checked only when its fields are fixed
+    /// (`host_record_fields`).
     fn check_field(&self, known: &Known, shown: &str, attr: &str) -> Result<(), ShellError> {
         let Kind::Record(ty) = &known.kind else {
             return Ok(());
@@ -972,16 +1005,21 @@ impl<'a> Checker<'a> {
         };
         let mut fields: Vec<&str> = Vec::new();
         for class in classes {
-            // Not a class the program declares (a host result).
-            let Some(record) = self.facts.records.get(class) else {
-                return Ok(());
+            let declared: Vec<&str> = match self.facts.records.get(class) {
+                Some(record) => record.fields.iter().map(|field| field.name.as_str()).collect(),
+                // A host result whose fields are fixed; any other host result
+                // is not checked.
+                None => match host_record_fields(class) {
+                    Some(host) => host.to_vec(),
+                    None => return Ok(()),
+                },
             };
-            for field in &record.fields {
-                if field.name == attr {
+            for field in declared {
+                if field == attr {
                     return Ok(());
                 }
-                if !fields.contains(&field.name.as_str()) {
-                    fields.push(&field.name);
+                if !fields.contains(&field) {
+                    fields.push(field);
                 }
             }
         }
@@ -1326,6 +1364,19 @@ fn type_as_value(name: &str, hint: Option<String>) -> ShellError {
     ))
 }
 
+/// `stat(p) is None`: a host builtin returns its record or raises.
+fn never_none(value: &Expr, ty: &str) -> ShellError {
+    let shown = shown_expr(value);
+    let hint = if ty == "FileStat" {
+        "stat() raises FileNotFoundError for a missing path. To test whether a path exists, write `exists(path)`, which returns True or False".to_string()
+    } else {
+        "Read the record's fields to see how it went (a command's `ok` or `exit_code`); an error it cannot recover from is raised, and try/except catches it".to_string()
+    };
+    type_error(format!(
+        "`{shown}` is a {ty} record and is never None, so comparing it with None cannot tell anything. {hint}"
+    ))
+}
+
 /// `.ask(output={{"path": str}})`: `output=` takes a type. The message shows
 /// the class to declare, with the fields the dict lists.
 fn dict_as_output(fields: &[(String, Expr)]) -> ShellError {
@@ -1355,6 +1406,7 @@ fn shown_expr(expr: &Expr) -> String {
     match expr {
         Expr::Name(name) => name.clone(),
         Expr::Attribute { value, attr } => format!("{}.{attr}", shown_expr(value)),
+        Expr::Call(call) => format!("{}(...)", call.name),
         _ => "value".to_string(),
     }
 }
@@ -1441,6 +1493,49 @@ mod tests {
         ].map(|source| format!("{TYPES}{source}")).each_ref().map(String::as_str));
         // So is a value an earlier call in the session left under the name.
         check_in_session("print({\"kept\": set})", &["set"]).expect("a session value");
+    }
+
+    #[test]
+    fn percent_formatting_of_a_string_is_rejected_before_the_run() {
+        assert_rejected(&[
+            ("kind = \"x\"\nprompt = \"Use the conventions for: %s.\" % kind", "Stone has no `%` formatting of strings"),
+            ("n = 3\nline = f\"{n} of %d\" % n", "Write an f-string instead"),
+        ]);
+        assert_accepted(&["n = 7\nprint(n % 2, -7 % 2)", "def f(x):\n    return x % 3"]);
+    }
+
+    #[test]
+    fn a_host_record_compared_with_none_is_rejected_before_the_run() {
+        assert_rejected(&[
+            (
+                "has_django = stat(\"/testbed/tests/runtests.py\") is not None",
+                "`stat(...)` is a FileStat record and is never None, so comparing it with None cannot tell anything. stat() raises FileNotFoundError for a missing path. To test whether a path exists, write `exists(path)`",
+            ),
+            ("def f(p):\n    info = stat(p)\n    if info == None:\n        return 0\n    return 1", "`info` is a FileStat record and is never None"),
+            ("ok = None is run([\"true\"])", "`run(...)` is a RunResult record and is never None, so comparing it with None cannot tell anything. Read the record's fields"),
+        ]);
+        assert_accepted(&[
+            "has_django = exists(\"/testbed/tests/runtests.py\")",
+            "def f(x):\n    return x is None",
+            "r = run([\"true\"])\nprint(r.ok is True, r.exit_code != 0)",
+        ]);
+    }
+
+    #[test]
+    fn a_misspelled_field_of_a_test_run_or_file_stat_is_rejected_before_the_run() {
+        assert_rejected(&[
+            (
+                "t = run_tests([\"pytest\"], runner=\"pytest\")\nprint(t.error_count)",
+                "record `TestRun` has no field `error_count`; its fields are: ok, runner, command, exit_code, timed_out, complete, passed, failed",
+            ),
+            ("print(stat(\"a.txt\").bytes)", "record `FileStat` has no field `bytes`; its fields are: path, type"),
+        ]);
+        assert_accepted(&[
+            "t = run_tests([\"pytest\"], runner=\"pytest\")\nprint(t.failed, t.failed_tests, t.output, t.problem)",
+            "print(stat(\"a.txt\").size)",
+            // A command result's fields vary with how it ended; not checked.
+            "r = run([\"true\"])\nprint(r.explanation)",
+        ]);
     }
 
     #[test]

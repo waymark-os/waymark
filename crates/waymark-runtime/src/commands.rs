@@ -108,7 +108,7 @@ report = workflow_run(workflow("build", build_artifact))"#,
     StoneHelpEntry {
         name: "command_succeeded",
         signature: r#"command_succeeded(argv: list[str] | None = None) -> workflow_evidence_spec"#,
-        use_when: "Require the latest stage action to be the exact command and to have completed successfully. With no argument, in a stage whose body is plain code: require whichever command the body returned (`return run(cmd)`) to have exited with 0, so the command can be chosen while the stage runs.",
+        use_when: "Require the latest stage action to be the exact command and to have completed successfully. With no argument, in a stage whose body is plain code: require whichever command the body returned (`return run(cmd)`) to have exited with 0, so the command can be chosen while the stage runs. A returned `run_tests(...)` record must also be `ok`: its runner's summary was found, a test passed, and none failed.",
         examples: &[
             r#"ran = command_succeeded(["node", "vm.js"])"#,
             r#"ran = command_succeeded()"#,
@@ -162,7 +162,7 @@ report = workflow_run(workflow("build", build_artifact))"#,
         name: "stage",
         signature: r#"@stage(evidence: workflow_evidence_spec | callable, name: str? = None, goal: str? = None, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, max_actions: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None)
 def name(step): ... -> workflow_stage"#,
-        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure. on_fail=\"build\" sends the workflow back to the earlier stage `build` when this stage's evidence stays unsatisfied, at most max_returns times (1 to 8); that stage then runs again with step.returned holding the failed stage, its evidence summary, and its last outcome. when=f calls f(step) when the stage is reached and skips the stage on False.",
+        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure. on_fail=\"build\" sends the workflow back to the earlier stage `build` when this stage's evidence stays unsatisfied or its body raises an error, at most max_returns times (1 to 8); that stage then runs again with step.returned holding the failed stage, its evidence summary, and its last outcome. when=f calls f(step) when the stage is reached and skips the stage on False.",
         examples: &[
             r#"def repair_artifact(step):
     return run(["sh", "-c", "printf ready > artifact.txt"])
@@ -946,7 +946,21 @@ change = diff(since=base)
         signature: "stat(path: str, follow_symlinks: bool = False) -> record",
         use_when: "Use to inspect file type, size, and timestamps.",
         examples: &[r#"info = stat("/app/input.txt")"#],
-        avoid: &["Use ls/list_dir when you need multiple directory entries."],
+        avoid: &[
+            "Use ls/list_dir when you need multiple directory entries.",
+            "stat() raises FileNotFoundError for a path that does not exist; it never returns None. To test whether a path exists, use exists(path).",
+        ],
+        aliases: &[],
+    },
+    StoneHelpEntry {
+        name: "exists",
+        signature: "exists(path: str) -> bool",
+        use_when: "Use to test whether a file or directory is present before reading it or to tell which kind of checkout you are in. A missing path is False; it does not raise.",
+        examples: &[
+            r#"has_input = exists("/app/input.txt")"#,
+            r#"kind = "django" if exists("/app/tests/runtests.py") else "other""#,
+        ],
+        avoid: &["Do not write stat(path) is not None; stat() raises for a missing path."],
         aliases: &[],
     },
     StoneHelpEntry {
@@ -2120,10 +2134,10 @@ const STONE_HELP_TOPICS: &[StoneHelpTopic] = &[
         summary: "Author a sequential evidence-gated task harness with optional one-decision agent control inside each bounded stage.",
         bullets: &[
             "Write `workflow name:` at top level, indent `stage name(goal=..., inputs=..., max_actions=..., checkpoint=...):` by four spaces, place direct `ensure <typed evidence>` contracts in the stage body, and execute with `run name` or workflow_run(name). Use inputs=[\"inspect\"] to import all producer findings or inputs={\"inspect\": {\"field\": \"kind\"}} for a checked selective interface.",
-            "A deterministic stage may contain ordinary Stone effects; inside its body `step` is the stage context (step.stage_outputs, step.returned, step.attempt), and ending the body with `return run(cmd)` hands that command's result to the gate: `ensure command_succeeded()` then holds when that command exited with 0, whatever the body chose to run, and `ensure command_succeeded([...])` when it was also exactly the command named. An `ensure` line is fixed when the stage is declared, so it cannot name the body's variables. `agent_loop()` must be its only executable action and resolves to a visible `def agent_loop(step)` callback, such as examples/scripts/standard_stage_agent.stone.",
+            "A deterministic stage may contain ordinary Stone effects; inside its body `step` is the stage context (step.stage_outputs, step.returned, step.attempt), and ending the body with `return run(cmd)` hands that command's result to the gate: `ensure command_succeeded()` then holds when that command exited with 0, whatever the body chose to run (for `return run_tests(cmd, runner=...)`, when the test run is `ok`), and `ensure command_succeeded([...])` when it was also exactly the command named. An `ensure` line is fixed when the stage is declared, so it cannot name the body's variables. `agent_loop()` must be its only executable action and resolves to a visible `def agent_loop(step)` callback, such as examples/scripts/standard_stage_agent.stone.",
             "The kernel calls that callback once per decision, checks every ensure contract after each returned action, and stops after max_actions; the callback receives goal, current missing evidence, previous outcome, and completed stages in step.",
             "A finish claim is only another returned action. It cannot advance a stage while evidence remains missing.",
-            "Add on_fail=\"fix\", max_returns=2 to a stage to go back to the earlier stage `fix` when its evidence stays missing; `fix` runs again and receives the failure in step.returned (failed_stage, summary, outcome), and every stage whose inputs name a stage that ran again runs again too. Add when=f to skip a stage when f(step) is False. Wiring mistakes (an input or on_fail that names no earlier stage, an input field the producer does not declare) are rejected before the program runs.",
+            "Add on_fail=\"fix\", max_returns=2 to a stage to go back to the earlier stage `fix` when its evidence stays missing or its body raises an error; `fix` runs again and receives the failure in step.returned (failed_stage, summary, outcome), and every stage whose inputs name a stage that ran again runs again too. Add when=f to skip a stage when f(step) is False. Wiring mistakes (an input or on_fail that names no earlier stage, an input field the producer does not declare) are rejected before the program runs.",
             "A requested checkpoint is created only after fresh satisfied evidence. Later stages may therefore resume or branch from a verified semantic frontier.",
             "Workflow blocks lower to the same typed workflow_stage/workflow/workflow_run kernel as @stage declarations; there is no second workflow engine or author-facing DAG.",
         ],

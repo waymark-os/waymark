@@ -4055,6 +4055,7 @@ impl Evaluator<'_> {
             "last" => self.eval_last_call(call),
             "read_text" | "read_file" => self.eval_read_text_call(call),
             "stat" => self.eval_stat_call(call),
+            "exists" => self.eval_exists_call(call),
             "mkdir" => self.eval_mkdir_call(call),
             "rm" => self.eval_rm_call(call),
             "edit" | "edit_file" => self.eval_edit_call(call),
@@ -4978,6 +4979,24 @@ impl Evaluator<'_> {
         let path = value_to_path_string(&path, "stat")?;
         let target = self.resolve_script_path(&path)?;
         Ok(RuntimeValue::Nu(stat_record(&target, follow_symlinks)?))
+    }
+
+    fn eval_exists_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let [path] = call.positional.as_slice() else {
+            return Err(stone_error("exists", "exists() requires exactly one path"));
+        };
+        if !call.named.is_empty() {
+            return Err(stone_error("exists", "exists() takes no keyword arguments"));
+        }
+        let path = self
+            .eval_expr_value(path)?
+            .into_nu_value("exists")?;
+        let path = value_to_path_string(&path, "exists")?;
+        let target = self.resolve_script_path(&path)?;
+        Ok(RuntimeValue::Nu(Value::bool(
+            crate::stone_file_ops::path_exists(&target)?,
+            Span::unknown(),
+        )))
     }
 
     fn eval_list_dir_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
@@ -8203,6 +8222,10 @@ impl Evaluator<'_> {
             }
 
             let mut stage_completed = false;
+            // An error the stage body raised, in a stage with on_fail: the
+            // stage has failed, and the workflow goes back as for a gate
+            // that did not hold.
+            let mut raised: Option<Value> = None;
             let mut attempt = 1_u32;
             loop {
                 attempts = attempt;
@@ -8220,13 +8243,31 @@ impl Evaluator<'_> {
                     latest_outcome.as_ref(),
                     returned.as_ref(),
                 );
-                let action = self.invoke_workflow_action_handler(
-                    workflow,
-                    stage,
-                    "action",
-                    &stage.action,
-                    context,
-                )?;
+                let value = match self.invoke_workflow_handler(&stage.action, context) {
+                    Err(error)
+                        if stage.edges().on_fail.is_some() && !self.is_control_stop(&error) =>
+                    {
+                        clock += 1;
+                        acted_at[stage_index] = clock;
+                        raised = Some(shell_error_record(&error));
+                        break;
+                    }
+                    other => other
+                        .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?,
+                };
+                // A bare `return` ends a stage body early, the same as
+                // reaching its end: the gate decides whether the stage is done.
+                let value = match value {
+                    RuntimeValue::Nu(Value::Nothing { .. }) => {
+                        let mut done = Record::new();
+                        done.push("ok", Value::bool(true, Span::unknown()));
+                        done.push("kind", Value::string("stage_action", Span::unknown()));
+                        RuntimeValue::Nu(Value::record(done, Span::unknown()))
+                    }
+                    other => other,
+                };
+                let action = parse_workflow_action_result(value)
+                    .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?;
                 clock += 1;
                 acted_at[stage_index] = clock;
                 merge_workflow_finding_updates(
@@ -8389,11 +8430,21 @@ impl Evaluator<'_> {
                 continue;
             }
 
+            let failed_outcome = match raised {
+                Some(error) => {
+                    evidence = WorkflowEvidence {
+                        satisfied: false,
+                        summary: raised_summary(&error),
+                        references: Vec::new(),
+                    };
+                    Some(error)
+                }
+                None => last_repair.clone().or_else(|| last_action.clone()),
+            };
             let checkpoint = WorkflowCheckpointResult::skipped(
                 stage.checkpoint,
                 "stage evidence remained unsatisfied",
             );
-            let failed_outcome = last_repair.clone().or_else(|| last_action.clone());
             reports[stage_index] = Some(workflow_stage_report(
                 stage,
                 "failed",
@@ -16096,6 +16147,7 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "sort",
     "sorted",
     "stat",
+    "exists",
     "str",
     "sum",
     "to_json",
@@ -16824,15 +16876,48 @@ fn workflow_error(message: impl Into<String>) -> ShellError {
     stone_error("workflow", message)
 }
 
+/// `the stage body raised ValueError: edit failed`, for the report and for
+/// the stage the workflow goes back to (`step.returned.summary`).
+fn raised_summary(error: &Value) -> String {
+    let message = match error {
+        Value::Record { val, .. } => match val.get("message") {
+            Some(Value::String { val, .. }) => val.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    bounded_text(
+        &format!("the stage body raised {}: {message}", error_record_type(error)),
+        1_024,
+    )
+}
+
 fn workflow_callback_error(
     workflow: &Workflow,
     stage: &WorkflowStage,
     phase: &str,
     error: ShellError,
 ) -> ShellError {
+    // Say what was raised, as `except` would see it, rather than the
+    // internal error structure.
+    let record = shell_error_record(&error);
+    let message = match &record {
+        Value::Record { val, .. } => match val.get("message") {
+            Some(Value::String { val, .. }) => val.clone(),
+            _ => format!("{error:?}"),
+        },
+        _ => format!("{error:?}"),
+    };
+    let hint = if phase == "action" && stage.edges().on_fail.is_none() {
+        "; the error ended the workflow because the stage has no on_fail= to go back to"
+    } else {
+        ""
+    };
     workflow_error(format!(
-        "workflow `{}` stage `{}` {phase} callback failed: {error:?}",
-        workflow.name, stage.name
+        "workflow `{}` stage `{}` {phase} raised {}: {message}{hint}",
+        workflow.name,
+        stage.name,
+        error_record_type(&record)
     ))
 }
 
@@ -16955,7 +17040,12 @@ fn workflow_evidence_satisfaction(value: &Value) -> Result<(bool, Option<String>
         return value_to_bool(value, "workflow_evidence satisfied")
             .map(|satisfied| (satisfied, None));
     }
-    let record = value_record(value, "workflow_evidence result")?;
+    let Value::Record { val: record, .. } = value else {
+        return Err(workflow_error(format!(
+            "workflow_evidence() takes a bool or a command result as its first argument, and got {}. `a and b` gives one of the two values, not a bool; write the test out, for example `len(items) > 0 and name != \"\"`",
+            crate::stone_builtins::value_type_name(value)
+        )));
+    };
     let satisfied = record
         .get("ok")
         .ok_or_else(|| workflow_error("workflow_evidence result records must contain boolean `ok`"))
@@ -17283,10 +17373,17 @@ fn workflow_command_evidence(
             Vec::new(),
         ));
     };
-    let Some(argv) = outcome.get("argv") else {
+    // A test run (`run_tests`) names its argv `command`, and its `ok` also
+    // requires that the runner's summary was found, a test passed, and none
+    // failed.
+    let test_run = outcome.get("runner").is_some();
+    let argv = outcome
+        .get("argv")
+        .or_else(|| test_run.then(|| outcome.get("command")).flatten());
+    let Some(argv) = argv else {
         let text = match expected {
             Some(_) => format!("latest stage action does not identify {wanted}"),
-            None => "the stage body did not return a command result; end the body with `return run([...])`".to_string(),
+            None => "the stage body did not return a command result; end the body with `return run([...])` or `return run_tests([...])`".to_string(),
         };
         return Ok((false, summary(text), Vec::new()));
     };
@@ -17317,17 +17414,67 @@ fn workflow_command_evidence(
             observed,
         ))
     } else {
-        Ok((
-            false,
-            summary(format!(
-                "command {observed_text} failed{}",
-                exit_code
-                    .map(|code| format!(" with exit code {code}"))
-                    .unwrap_or_default()
-            )),
-            observed,
-        ))
+        let problem = match outcome.get("problem") {
+            Some(Value::String { val, .. }) if test_run => format!(": {val}"),
+            _ => String::new(),
+        };
+        let head = format!(
+            "command {observed_text} failed{}{problem}",
+            exit_code
+                .filter(|code| *code != 0 || !test_run)
+                .map(|code| format!(" with exit code {code}"))
+                .unwrap_or_default()
+        );
+        // The command can be long; keep room for what failed.
+        let head = bounded_text(&head, 360);
+        Ok((false, summary(head + &failure_detail(outcome, test_run)), observed))
     }
+}
+
+/// What a stage sent back to needs to act on a failed command: the failing
+/// tests and the end of the output, which is where a runner prints the
+/// assertion and a command its error. Sized so the whole summary stays
+/// within its bound.
+fn failure_detail(outcome: &Record, test_run: bool) -> String {
+    const TAIL_CHARS: usize = 420;
+    let mut detail = String::new();
+    if let Some(Value::List { vals, .. }) = outcome.get("failed_tests") {
+        let names: Vec<&str> = vals
+            .iter()
+            .filter_map(|value| match value {
+                Value::String { val, .. } => Some(val.as_str()),
+                _ => None,
+            })
+            .take(5)
+            .collect();
+        if !names.is_empty() {
+            let mut failing = names.join(", ");
+            if vals.len() > names.len() {
+                failing.push_str(&format!(" and {} more", vals.len() - names.len()));
+            }
+            detail.push_str(&format!("; failing: {}", bounded_text(&failing, 200)));
+        }
+    }
+    let output = if test_run {
+        outcome.get("output")
+    } else {
+        outcome
+            .get("stderr")
+            .filter(|value| matches!(value, Value::String { val, .. } if !val.trim().is_empty()))
+            .or_else(|| outcome.get("stdout"))
+    };
+    if let Some(Value::String { val, .. }) = output {
+        let text = val.trim_end();
+        let start = text
+            .char_indices()
+            .rev()
+            .nth(TAIL_CHARS)
+            .map_or(0, |(index, _)| index);
+        if !text.is_empty() {
+            detail.push_str(&format!("; output ends: {}", &text[start..]));
+        }
+    }
+    detail
 }
 
 fn workflow_stdout_evidence(context: &Value) -> Result<(bool, String, usize), ShellError> {
@@ -18380,7 +18527,12 @@ fn parse_workflow_evidence(value: RuntimeValue) -> Result<WorkflowEvidence, Shel
 fn parse_workflow_action_result(value: RuntimeValue) -> Result<WorkflowActionResult, ShellError> {
     let full = value.into_nu_value("workflow action callback")?;
     let compact = {
-        let record = value_record(&full, "workflow action callback")?;
+        let Value::Record { val: record, .. } = &full else {
+            return Err(workflow_error(format!(
+                "a stage action must return a record with boolean `ok` (for example `return run(cmd)`) or nothing, and this one returned {}. In a `workflow name:` block a stage body needs no return",
+                crate::stone_builtins::value_type_name(&full)
+            )));
+        };
         let Some(ok) = record.get("ok") else {
             return Err(workflow_error(
                 "workflow action and repair callbacks must return a record with boolean `ok`",
@@ -25499,6 +25651,43 @@ emit({"written": written, "content": cat("out.txt")})
     }
 
     #[test]
+    fn checked_host_record_fields_match_the_records_the_runtime_builds() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("host-record-fields")?;
+        let program = lower_source(
+            r#"write_text("a.txt", "x")
+emit({
+    "TestRun": keys(run_tests(["true"], runner="pytest")),
+    "FileStat": keys(stat("a.txt")),
+})
+"#,
+        )?;
+        let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output, nu_protocol::Span::unknown())?;
+        for ty in ["TestRun", "FileStat"] {
+            let declared = crate::stone_record_access::host_record_fields(ty).expect(ty);
+            let built: Vec<&str> = value[ty]
+                .as_array()
+                .expect(ty)
+                .iter()
+                .map(|key| key.as_str().expect("key"))
+                .collect();
+            // Every field the runtime builds is declared; the declared list
+            // may also name the optional ones (files, rests_on, seq).
+            for field in &built {
+                assert!(declared.contains(field), "{ty}.{field} is built but not declared");
+            }
+            for field in declared {
+                assert!(
+                    built.contains(field) || ["files", "rests_on", "seq"].contains(field),
+                    "{ty}.{field} is declared but not built"
+                );
+            }
+        }
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
     fn evaluates_portable_file_adapter_primitives() -> Result<(), ShellError> {
         let (engine_state, mut stack, root) = test_engine("file-adapter")?;
 
@@ -25518,6 +25707,7 @@ emit({
     "is_file": info.is_file,
     "listed": entries[0].name,
     "listed_type": entries[0].type,
+    "exists": [exists("nested/out.txt"), exists("nested"), exists("nested/missing.txt")],
 })
 "#,
         )?;
@@ -25531,7 +25721,8 @@ emit({
                 "type": "file",
                 "is_file": true,
                 "listed": "out.txt",
-                "listed_type": "file"
+                "listed_type": "file",
+                "exists": [true, true, false]
             })
         );
 
@@ -26562,6 +26753,40 @@ emit({
     }
 
     #[test]
+    fn a_bare_return_ends_a_stage_body_and_the_gate_decides() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-block-bare-return")?;
+        let program = lower_source(
+            r#"state = {"skip": True}
+
+workflow task:
+    stage build(goal="produce artifact"):
+        run(["sh", "-c", "printf ready > artifact.txt"])
+        if state["skip"]:
+            return
+        run(["sh", "-c", "printf more >> artifact.txt"])
+        ensure file_nonempty("artifact.txt")
+
+    stage check(goal="never written"):
+        if state["skip"]:
+            return
+        ensure file_nonempty("missing.txt")
+
+report = workflow_run(task)
+emit({"ok": report.ok, "failed_stage": report.failed_stage, "build": report.stages[0].status})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(false));
+        assert_eq!(value["failed_stage"], json_value!("check"));
+        assert_eq!(value["build"], json_value!("completed"));
+        assert_eq!(std::fs::read_to_string(root.join("artifact.txt")).ok().as_deref(), Some("ready"));
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
     fn workflow_projects_declared_finding_outputs_into_dependent_stages() -> Result<(), ShellError>
     {
         let (engine_state, mut stack, root) = test_engine("workflow-stage-outputs")?;
@@ -26715,6 +26940,152 @@ emit({
             value["report"]
                 .as_str()
                 .is_some_and(|summary| summary.contains("did not return a command result")),
+            "{value}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_raised_in_a_stage_body_goes_back_under_on_fail() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-raise-goes-back")?;
+        // `fix` raises twice, then succeeds; each raise sends the workflow
+        // back to `locate`, which sees what was raised. `stuck` raises every
+        // time: once its return is used, the workflow reports the stage as
+        // failed instead of stopping the program.
+        let program = lower_source(
+            r#"state = {"locates": 0, "fixes": 0, "seen": []}
+
+workflow recovers:
+    stage locate(goal="find"):
+        state["locates"] = state["locates"] + 1
+        if step.returned is not None:
+            state["seen"].append(step.returned.summary)
+        return run(["true"])
+        ensure command_succeeded()
+
+    stage fix(goal="edit", inputs=["locate"], on_fail="locate", max_returns=2):
+        state["fixes"] = state["fixes"] + 1
+        if state["fixes"] < 3:
+            raise ValueError("edit failed")
+        return run(["true"])
+        ensure command_succeeded()
+
+workflow stuck:
+    stage a(goal="a"):
+        return run(["true"])
+        ensure command_succeeded()
+
+    stage b(goal="b", inputs=["a"], on_fail="a"):
+        if True:
+            raise ValueError("never works")
+        return run(["true"])
+        ensure command_succeeded()
+
+first = workflow_run(recovers)
+second = workflow_run(stuck)
+emit({
+    "ok": first.ok,
+    "state": state,
+    "returned_type": first.returns[0].outcome.type,
+    "stuck": [second.ok, second.failed_stage, second.stages[1].status, second.stages[1].evidence.summary],
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true), "{value}");
+        assert_eq!(
+            value["state"],
+            json_value!({
+                "locates": 3,
+                "fixes": 3,
+                "seen": [
+                    "the stage body raised ValueError: edit failed",
+                    "the stage body raised ValueError: edit failed"
+                ]
+            })
+        );
+        assert_eq!(value["returned_type"], json_value!("ValueError"));
+        assert_eq!(
+            value["stuck"],
+            json_value!([false, "b", "failed", "the stage body raised ValueError: never works"])
+        );
+
+        // Without on_fail the error still ends the program, and says so.
+        let program = lower_source(
+            r#"workflow plain:
+    stage a(goal="a"):
+        if True:
+            raise ValueError("no way back")
+        return run(["true"])
+        ensure command_succeeded()
+
+workflow_run(plain)
+"#,
+        )?;
+        let Err(error) =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+        else {
+            panic!("a raise in a stage without on_fail ends the program");
+        };
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains("stage `a` action raised ValueError: no way back")
+                && rendered.contains("no on_fail= to go back to"),
+            "{rendered}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn command_gate_accepts_a_test_run_the_stage_body_returned() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-test-run-gate")?;
+        // A returned `run_tests` record satisfies the gate only when its own
+        // `ok` holds: a test passed and none failed, not just exit code 0.
+        let program = lower_source(
+            r#"workflow passing:
+    stage check(goal="the chosen tests pass"):
+        return run_tests(["printf", "PASSED t.py::test_a\n1 passed in 0.01s\n"])
+        ensure command_succeeded()
+
+workflow failing:
+    stage check(goal="the chosen tests pass"):
+        return run_tests(["sh", "-c", "printf 'FAILED t.py::test_b - boom\n1 failed in 0.01s\n'; exit 1"])
+        ensure command_succeeded()
+
+workflow empty:
+    stage check(goal="the chosen tests pass"):
+        return run_tests(["printf", "no tests ran in 0.01s\n"])
+        ensure command_succeeded()
+
+emit([workflow_run(w).stages[0].evidence for w in [passing, failing, empty]])
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value[0]["satisfied"], json_value!(true), "{value}");
+        assert_eq!(value[1]["satisfied"], json_value!(false), "{value}");
+        assert!(
+            value[1]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("failed with exit code 1: 1 test(s) failed")),
+            "{value}"
+        );
+        // The stage sent back learns which test failed and how.
+        assert!(
+            value[1]["summary"].as_str().is_some_and(|summary| summary
+                .contains("; failing: t.py::test_b; output ends: FAILED t.py::test_b - boom")),
+            "{value}"
+        );
+        assert_eq!(value[2]["satisfied"], json_value!(false), "{value}");
+        assert!(
+            value[2]["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains("failed: no tests passed")),
             "{value}"
         );
         let _ = std::fs::remove_dir_all(root);

@@ -13,6 +13,10 @@
 //!   `workflow("name", a, b)` call whose stages are names of top-level
 //!   `@stage` functions.
 //!
+//! One more before-run rule is about gates, not wiring: a stage whose gate
+//! only checks files that an earlier stage's gate checks would never run its
+//! body ([`reused_gate_problem`]).
+//!
 //! The before-run check only compares declared names. Whatever the source
 //! does not state as a literal (a computed `inputs=`, an evidence function,
 //! a stage built with `workflow_stage(...)`) is left to the run, where the
@@ -23,7 +27,8 @@ use std::collections::{HashMap, HashSet};
 use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
 use crate::stone_ast::{
-    at_statement, locate_in, AssignTarget, Block, Call, Expr, FunctionDef, Program, Stmt,
+    at_statement, locate_in, AssignTarget, Block, Call, Expr, FormattedStringPart, FunctionDef,
+    Program, Stmt,
 };
 use crate::stone_record_access::for_each_child;
 
@@ -149,15 +154,27 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     };
     for (offset, statement) in program.statements.located() {
         if let Stmt::FunctionDef(function) = statement {
-            if let Some(problem) = bound_problem(function).or_else(|| gate_problem(function)) {
+            if let Some(problem) = bound_problem(function)
+                .or_else(|| gate_problem(function))
+                .or_else(|| stage_body_problem(function))
+            {
                 return Err(located(problem, offset));
             }
         }
     }
+    let definitions: HashMap<&str, &FunctionDef> = program
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Stmt::FunctionDef(function) => Some((function.name.as_str(), function)),
+            _ => None,
+        })
+        .collect();
     let mut problem = None;
     for_each_workflow(&program.statements, &stages, &mut |name, views, functions| {
         if problem.is_none() {
             problem = wiring_problem(name, views)
+                .or_else(|| reused_gate_problem(name, views, functions, &definitions))
                 .map(|(stage, message)| (message, functions[stage].to_string()));
         }
     });
@@ -178,6 +195,25 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
 pub(crate) fn warnings(statements: &Block) -> Vec<String> {
     let stages = declared_stages(statements);
     let mut found = Vec::new();
+    // A workflow is a value until `workflow_run` runs it. Not an error: a
+    // session may run it in a later call.
+    if !calls_any(statements, &["workflow_run", "workflow_main"]) {
+        let mut declared = Vec::new();
+        for statement in statements.iter() {
+            statement_exprs(statement, &mut |expr| {
+                workflow_calls(expr, &mut |call| {
+                    if let Some(Expr::String(name)) = call.positional.first() {
+                        declared.push(name.clone());
+                    }
+                })
+            });
+        }
+        for name in declared {
+            found.push(format!(
+                "workflow `{name}` is declared but this program never runs it: no stage runs until `report = workflow_run({name})`. Add that line after the workflow, then read `report.ok` and `report.failed_stage`"
+            ));
+        }
+    }
     for_each_workflow(statements, &stages, &mut |name, views, _| {
         for stage in views {
             for input in stage.inputs.iter().flatten() {
@@ -260,6 +296,152 @@ fn gate_problem(function: &FunctionDef) -> Option<String> {
             "stage `{name}` has the gate command_succeeded(), which checks the command result the stage body returns, but the body never returns one. End the body with `return run([...])`, or return the result it kept: `result = run(cmd)` ... `return result`"
         )),
         _ => None,
+    }
+}
+
+/// A stage that cannot get past its first run: a `decision_recorded(...)`
+/// gate on a plain-code body (only an agent loop records a decision), or an
+/// `@stage` function that returns nothing (the action must return a record
+/// with `ok`; a `stage` block adds that return itself).
+fn stage_body_problem(function: &FunctionDef) -> Option<String> {
+    fn needs_decision(evidence: &Expr) -> bool {
+        let Expr::Call(call) = evidence else {
+            return false;
+        };
+        match call.name.as_str() {
+            "decision_recorded" => true,
+            "all_evidence" => call.positional.iter().any(needs_decision),
+            _ => false,
+        }
+    }
+    let stage = function.stage.as_ref()?;
+    if matches!(stage.agent_loop, Some(Expr::Bool(true))) {
+        return None;
+    }
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name,
+        _ => &function.name,
+    };
+    let block = function.name.starts_with("__stone_workflow_");
+    let body: &[Stmt] = &function.body;
+    let written = if block {
+        &body[..body.len().saturating_sub(1)]
+    } else {
+        body
+    };
+    // A body that calls agent_loop() lets the model act and record; what it
+    // records is not visible in the source.
+    if returns_a_value(written) || calls_any(written, &["agent_loop"]) {
+        return None;
+    }
+    if needs_decision(&stage.evidence) {
+        return Some(format!(
+            "stage `{name}` has the gate decision_recorded(...), which holds only after the model records a decision in an agent_loop() stage. This stage's body is plain code, so the gate can never hold and the workflow would stop here every time. Gate it on a file the body writes instead: write_text(\"/testbed/.scratch/{name}.txt\", ...) and ensure file_nonempty(\"/testbed/.scratch/{name}.txt\")"
+        ));
+    }
+    if !block {
+        return Some(format!(
+            "stage `{name}`: a function declared with @stage(...) must return a record with a boolean `ok` (for example `return run(cmd)`), and this body returns nothing, so the workflow would stop with an error when the stage runs. Return the result of the stage's last command, or write the workflow as a `workflow name:` block of `stage` entries, whose bodies need no return"
+        ));
+    }
+    None
+}
+
+/// A stage whose gate only checks files that an earlier stage's gate already
+/// checks. Once that earlier stage is done its file is there, so the later
+/// stage's gate already holds when the stage is reached and its body never
+/// runs (except after the workflow goes back to it). An earlier stage with
+/// `when=` may be skipped and leave the file missing, so it does not count.
+fn reused_gate_problem(
+    workflow: &str,
+    views: &[StageView],
+    functions: &[&str],
+    definitions: &HashMap<&str, &FunctionDef>,
+) -> Option<(usize, String)> {
+    let gates: Vec<Option<Vec<&Expr>>> = functions
+        .iter()
+        .map(|function| {
+            let stage = definitions.get(function)?.stage.as_ref()?;
+            let mut paths = Vec::new();
+            gate_files(&stage.evidence, &mut paths).then_some(paths)
+        })
+        .collect();
+    for (index, gate) in gates.iter().enumerate() {
+        let Some(paths) = gate else {
+            continue;
+        };
+        let owners = paths
+            .iter()
+            .map(|path| {
+                (0..index).find(|&earlier| {
+                    !views[earlier].has_when
+                        && gates[earlier]
+                            .as_ref()
+                            .is_some_and(|theirs| theirs.contains(path))
+                })
+            })
+            .collect::<Option<Vec<usize>>>();
+        let Some(owners) = owners else {
+            continue;
+        };
+        let Some(&owner) = owners.first() else {
+            continue;
+        };
+        let path = gate_path_text(paths[0]);
+        return Some((index, format!(
+            "workflow `{workflow}` stage `{}` gates on {path}, which stage `{}` already gates on. When `{}` is done the file is there, so the gate of `{}` already holds when it is reached and its body never runs. Give each stage a gate only its own work makes true: a file the stage itself writes (for example \"/testbed/.scratch/{}.done\"), or the command it runs with `return run(...)` and `ensure command_succeeded()`",
+            views[index].name,
+            views[owner].name,
+            views[owner].name,
+            views[index].name,
+            views[index].name,
+        )));
+    }
+    None
+}
+
+/// The paths a gate checks, when the gate is only file checks
+/// (`file_nonempty`, `file_valid`, `artifact`, or `all_evidence` of them)
+/// and each path is written without calls (literals, names, `+`, f-strings),
+/// so the same source text means the same path.
+fn gate_files<'a>(evidence: &'a Expr, paths: &mut Vec<&'a Expr>) -> bool {
+    let Expr::Call(call) = evidence else {
+        return false;
+    };
+    match call.name.as_str() {
+        "all_evidence" => call
+            .positional
+            .iter()
+            .all(|source| gate_files(source, paths)),
+        "file_nonempty" | "file_valid" | "artifact" => match call.positional.first() {
+            Some(path) if plain_path(path) => {
+                paths.push(path);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn plain_path(expr: &Expr) -> bool {
+    match expr {
+        Expr::String(_) | Expr::Name(_) => true,
+        Expr::Add { left, right } => plain_path(left) && plain_path(right),
+        Expr::FormattedString(parts) => parts.iter().all(|part| match part {
+            FormattedStringPart::Literal(_) => true,
+            FormattedStringPart::Expr(expr) | FormattedStringPart::Formatted { expr, .. } => {
+                plain_path(expr)
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn gate_path_text(path: &Expr) -> String {
+    match path {
+        Expr::String(text) => format!("the file \"{text}\""),
+        _ => "the same file".to_string(),
     }
 }
 
@@ -542,6 +724,40 @@ fn statement_exprs<'a>(statement: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// Whether any statement, at any depth (function bodies included), calls one
+/// of `names`.
+fn calls_any(statements: &[Stmt], names: &[&str]) -> bool {
+    fn in_expr(expr: &Expr, names: &[&str]) -> bool {
+        if matches!(expr, Expr::Call(call) if names.contains(&call.name.as_str())) {
+            return true;
+        }
+        let mut found = false;
+        for_each_child(expr, &mut |child, _| found |= in_expr(child, names));
+        found
+    }
+    statements.iter().any(|statement| {
+        let mut found = false;
+        statement_exprs(statement, &mut |expr| found |= in_expr(expr, names));
+        found
+            || match statement {
+                Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                    calls_any(body, names)
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => calls_any(then_branch, names) || calls_any(else_branch, names),
+                Stmt::Try { body, handlers } => {
+                    calls_any(body, names)
+                        || handlers.iter().any(|handler| calls_any(&handler.body, names))
+                }
+                Stmt::FunctionDef(function) => calls_any(&function.body, names),
+                _ => false,
+            }
+    })
+}
+
 fn workflow_calls<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Call)) {
     if let Expr::Call(call) = expr {
         if call.name == "workflow" {
@@ -567,6 +783,11 @@ mod tests {
 
     fn stage(name: &str, fields: &str, gate: &str) -> String {
         format!("    stage {name}(goal=\"{name}\"{fields}):\n        ensure {gate}\n\n")
+    }
+
+    /// A stage the model works in, so its decision gate can hold.
+    fn agent_stage(name: &str, fields: &str, gate: &str) -> String {
+        format!("    stage {name}(goal=\"{name}\"{fields}):\n        agent_loop()\n        ensure {gate}\n\n")
     }
 
     fn rejected(source: &str) -> String {
@@ -619,12 +840,12 @@ mod tests {
                 "stage `fix` input `locate` must name an earlier stage",
             ),
             (
-                stage("locate", "", FINDINGS)
+                agent_stage("locate", "", FINDINGS)
                     + &stage("fix", ", inputs={\"locate\": {\"test\": \"command\"}}", file),
                 "input `locate.test` is not declared by the producer's resolved decision contract",
             ),
             (
-                stage("locate", "", FINDINGS)
+                agent_stage("locate", "", FINDINGS)
                     + &stage("fix", ", inputs={\"locate\": {\"target\": \"command\"}}", file),
                 "input `locate.target` expects kind `command`, but the producer declares `path`",
             ),
@@ -651,7 +872,7 @@ mod tests {
         ] {
             // The first statement would fail if anything ran.
             let source = format!(
-                "def cond(step):\n    return True\n\nfail(\"ran\")\n\nworkflow task:\n{stages}run task\n"
+                "def cond(step):\n    return True\n\ndef agent_loop(step):\n    return {{\"ok\": True}}\n\nfail(\"ran\")\n\nworkflow task:\n{stages}run task\n"
             );
             let detail = rejected(&source);
             assert!(detail.contains("stone_admission_error"), "{detail}");
@@ -676,8 +897,8 @@ mod tests {
         for source in [
             // Correct wiring, with every new field.
             format!(
-                "def cond(step):\n    return True\n\nworkflow task:\n{}{}{}run task\n",
-                stage("locate", "", FINDINGS),
+                "def cond(step):\n    return True\n\ndef agent_loop(step):\n    return {{\"ok\": True}}\n\nworkflow task:\n{}{}{}run task\n",
+                agent_stage("locate", "", FINDINGS),
                 stage("fix", ", inputs={\"locate\": {\"target\": \"path\"}}, when=cond", "file_nonempty(\"a.txt\")"),
                 stage("verify", ", inputs=[\"locate\"], on_fail=\"locate\", max_returns=3", "file_nonempty(\"b.txt\")"),
             ),
@@ -692,13 +913,60 @@ mod tests {
     }
 
     #[test]
+    fn a_gate_file_an_earlier_stage_already_gates_on_is_rejected_before_the_run() {
+        let detail = rejected(&format!(
+            "workflow task:\n{}{}{}run task\n",
+            stage("setup", "", "file_nonempty(\"/w/.scratch/setup.txt\")"),
+            stage("fix", ", inputs=[\"setup\"]", "file_nonempty(\"/w/.scratch/fix.diff\")"),
+            stage("emit_patch", ", inputs=[\"fix\"]", "file_nonempty(\"/w/.scratch/setup.txt\")"),
+        ));
+        assert!(
+            detail.contains("stage `emit_patch` gates on the file \"/w/.scratch/setup.txt\", which stage `setup` already gates on")
+                && detail.contains("its body never runs"),
+            "{detail}"
+        );
+        assert!(detail.contains("\"code\":\"stage emit_patch"), "{detail}");
+
+        // The same path written as `DIR + "/kind.txt"`, inside all_evidence.
+        let detail = rejected(&format!(
+            "DIR = \"/w\"\nworkflow task:\n{}{}run task\n",
+            stage("setup", "", "file_nonempty(DIR + \"/kind.txt\")"),
+            stage("report", "", "all_evidence(file_nonempty(DIR + \"/kind.txt\"))"),
+        ));
+        assert!(detail.contains("stage `report` gates on the same file, which stage `setup` already gates on"), "{detail}");
+
+        for source in [
+            // An earlier stage with when= may be skipped and leave the file missing.
+            format!(
+                "def cond(step):\n    return True\n\nworkflow task:\n{}{}run task\n",
+                stage("repro", ", when=cond", "file_nonempty(\"r.txt\")"),
+                stage("fallback", "", "file_nonempty(\"r.txt\")"),
+            ),
+            // A gate with a part of its own can still be false.
+            format!(
+                "workflow task:\n{}{}run task\n",
+                stage("setup", "", "file_nonempty(\"a.txt\")"),
+                stage("check", "", "all_evidence(file_nonempty(\"a.txt\"), file_nonempty(\"b.txt\"))"),
+            ),
+            // A path built with a call is not known to be the same path.
+            format!(
+                "def gate_path():\n    return \"a.txt\"\n\nworkflow task:\n{}{}run task\n",
+                stage("one", "", "file_nonempty(gate_path())"),
+                stage("two", "", "file_nonempty(gate_path())"),
+            ),
+        ] {
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+        }
+    }
+
+    #[test]
     fn input_from_a_conditional_stage_is_a_warning() {
-        let file = "file_nonempty(\"out.txt\")";
         let source = format!(
-            "def cond(step):\n    return True\n\nworkflow task:\n{}{}{}run task\n",
-            stage("repro", ", when=cond", file),
-            stage("fix", ", inputs=[\"repro\"]", file),
-            stage("verify", ", inputs=[\"fix\"]", file),
+            "def cond(step):\n    return True\n\ndef agent_loop(step):\n    return {{\"ok\": True}}\n\nworkflow task:\n{}{}{}run task\n",
+            stage("repro", ", when=cond", "file_nonempty(\"repro.txt\")"),
+            stage("fix", ", inputs=[\"repro\"]", "file_nonempty(\"fix.txt\")"),
+            stage("verify", ", inputs=[\"fix\"]", "file_nonempty(\"verify.txt\")"),
         );
         let program = lower_source(&source).expect("lower");
         validate_program(&program, &[]).expect("admitted");
@@ -708,5 +976,71 @@ mod tests {
             found[0].contains("stage `fix` takes input from `repro`, which has when="),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_decision_gate_on_a_plain_code_stage_is_rejected_before_the_run() {
+        let detail = rejected(&format!(
+            "workflow task:\n{}run task\n",
+            stage("locate", "", "decision_recorded(fields=[\"target\"])")
+        ));
+        assert!(
+            detail.contains("stage `locate` has the gate decision_recorded(...), which holds only after the model records a decision in an agent_loop() stage"),
+            "{detail}"
+        );
+        let detail = rejected(
+            "@stage(evidence=all_evidence(file_nonempty(\"a\"), decision_recorded(fields=[\"x\"])))\ndef locate(step):\n    x = 1\n\nreport = workflow_run(workflow(\"task\", locate))\n",
+        );
+        assert!(detail.contains("stage `locate` has the gate decision_recorded(...)"), "{detail}");
+        // A body that returns its own decision record, or lets the model act.
+        for source in [
+            "@stage(evidence=decision_recorded(fields=[\"x\"]))\ndef locate(step):\n    return {\"ok\": True, \"kind\": \"decision_recorded\", \"message\": \"m\", \"findings\": {\"x\": \"y\"}}\n\nreport = workflow_run(workflow(\"task\", locate))\n".to_string(),
+            format!(
+                "def agent_loop(step):\n    return {{\"ok\": True}}\n\nworkflow task:\n{}run task\n",
+                agent_stage("locate", "", "decision_recorded(fields=[\"target\"])")
+            ),
+        ] {
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+        }
+    }
+
+    #[test]
+    fn a_stage_function_that_returns_nothing_is_rejected_before_the_run() {
+        let detail = rejected(
+            "@stage(name=\"setup\", evidence=file_nonempty(\"runner.txt\"))\ndef setup(step):\n    write_text(\"runner.txt\", \"pytest\")\n\nreport = workflow_run(workflow(\"task\", setup))\n",
+        );
+        assert!(
+            detail.contains("stage `setup`: a function declared with @stage(...) must return a record with a boolean `ok`")
+                && detail.contains("write the workflow as a `workflow name:` block"),
+            "{detail}"
+        );
+        // The same body in a `stage` block needs no return.
+        let source = "workflow task:\n    stage setup(goal=\"s\"):\n        write_text(\"runner.txt\", \"pytest\")\n        ensure file_nonempty(\"runner.txt\")\n\nreport = workflow_run(task)\n";
+        let program = lower_source(source).expect("lower");
+        validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+    }
+
+    #[test]
+    fn a_workflow_that_is_never_run_is_a_warning() {
+        let declared = format!("workflow task:\n{}", stage("fix", "", "file_nonempty(\"fix.txt\")"));
+        let program = lower_source(&declared).expect("lower");
+        validate_program(&program, &[]).expect("admitted");
+        let found = warnings(&program.statements);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("workflow `task` is declared but this program never runs it")
+                && found[0].contains("report = workflow_run(task)"),
+            "{found:?}"
+        );
+        // Run directly, through `run`, or from a function.
+        for ran in [
+            format!("{declared}report = workflow_run(task)\n"),
+            format!("{declared}run task\n"),
+            format!("{declared}def main(w):\n    return workflow_run(w)\n\nmain(task)\n"),
+        ] {
+            let program = lower_source(&ran).expect("lower");
+            assert_eq!(warnings(&program.statements), Vec::<String>::new(), "{ran}");
+        }
     }
 }
