@@ -248,11 +248,14 @@ the earlier stage `fix` and runs forward from there again.
 - An error the stage's body raises (its own `raise`, a failed `edit`, a
   missing file, a mistake in its code) is a failure of the stage too: no
   further attempt is made, and the workflow goes back. The summary says
-  `the stage body raised ValueError: ...` and `step.returned.outcome` is
+  `the stage body raised ValueError: ... (line 14: raise ValueError(...))`,
+  naming the line that raised it, and `step.returned.outcome` is
   the error record (`type`, `message`, ...). When the returns are used up
   the workflow ends failed at that stage and `workflow_run` returns the
   report; the program keeps going. A stage without `on_fail` lets the
-  error end the program, as before.
+  error end the program, as before; its `error.trace` goes from the
+  `workflow_run` line into the stage (a frame whose `function` is
+  `stage <name>`) and on into any function the stage called.
 
 **`when=f`.** `f(step)` is called each time the stage is reached, before
 its first evidence check. It must return `True` or `False`. On `False` the

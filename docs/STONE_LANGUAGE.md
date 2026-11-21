@@ -34,7 +34,9 @@ string its start and `... (N chars)`. It lists at most eight variables per
 line and leaves out functions, types, the model, a plain assignment's target
 (its old value is not what the line computes), and lambda or comprehension
 variables. For a compound statement only its own line counts: an `if`'s
-condition, a `for`'s iterable.
+condition, a `for`'s iterable. An error inside a `stage` body shows the
+`workflow_run` line, then the stage's line in a frame whose `function` is
+`stage <name>`, then each function the stage called.
 
 Errors found before the program runs (syntax errors, unsupported Python
 forms such as `global` or `del`, scope errors, unknown names, functions, or

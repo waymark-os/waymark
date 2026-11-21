@@ -2795,7 +2795,14 @@ expected to know about. Neither can be caught before the run. Test:
 A gap seen while reading these deaths: an error raised inside a stage
 body, or in a helper the body calls, names only the `workflow_run(...)`
 line. The writer and the reader then cannot see which line of the stage
-failed. Not fixed yet.
+failed. Fixed after the run: the trace goes on into the stage (its frame
+is named `stage locate`) and into any helper it called, and with
+`on_fail=` the failure summary ends with the line, `the stage body raised
+KeyError: ... (line 12: c = d["k"])`. The cause was that the workflow
+reports the error under a new message naming the stage, and the trace
+was tied to the old message. Tests:
+`uncaught_errors_carry_a_trace_of_file_line_and_code`,
+`an_error_raised_in_a_stage_body_goes_back_under_on_fail`.
 
 Run data: `scratchpad/e27/`.
 

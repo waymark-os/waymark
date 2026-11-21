@@ -108,6 +108,37 @@ impl ErrorTrace {
         self.open = false;
     }
 
+    /// `from`, whose frames are recorded, is being reported as `to`, the
+    /// error of stage `stage`: the frames now belong to `to`, and the
+    /// stage body's frame is named for the stage rather than for the
+    /// function a `stage` block becomes, a name the writer never saw.
+    pub(super) fn follow(&mut self, from: &ShellError, to: &ShellError, stage: &str) {
+        if self.frames.is_empty() || error_trace_key(from) != self.key {
+            return;
+        }
+        self.key = error_trace_key(to);
+        if let Some(frame) = self.frames.last_mut() {
+            if frame
+                .function
+                .as_deref()
+                .is_some_and(|name| name.starts_with("__stone_workflow_"))
+            {
+                frame.function = Some(format!("stage {stage}"));
+            }
+        }
+    }
+
+    /// Where `error` was raised, `line 12: c = b[5]`, when its frames are
+    /// recorded: for a stage's failure summary, where no trace is shown.
+    pub(super) fn origin(&self, error: &ShellError) -> Option<String> {
+        if error_trace_key(error) != self.key {
+            return None;
+        }
+        let frame = self.frames.first()?;
+        let (line, code) = frame.file.as_ref()?.line_at(frame.offset?);
+        Some(format!("line {line}: {code}"))
+    }
+
     /// The error left function `name`.
     pub(super) fn leave_function(&mut self, name: &str) {
         if let Some(frame) = self.frames.last_mut() {

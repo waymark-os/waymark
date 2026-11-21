@@ -8228,7 +8228,7 @@ impl Evaluator<'_> {
                 let applies = self
                     .invoke_workflow_handler(condition, context)
                     .and_then(|value| value.into_nu_value("when"))
-                    .map_err(|error| workflow_callback_error(workflow, stage, "when", error))?;
+                    .map_err(|error| self.stage_error(workflow, stage, "when", error))?;
                 let Value::Bool { val: applies, .. } = applies else {
                     return Err(workflow_error(format!(
                         "workflow `{}` stage `{}` when= must return True or False, got {}",
@@ -8351,6 +8351,8 @@ impl Evaluator<'_> {
             // stage has failed, and the workflow goes back as for a gate
             // that did not hold.
             let mut raised: Option<Value> = None;
+            // Where in the body it was raised, for the summary.
+            let mut raised_at: Option<String> = None;
             let mut attempt = 1_u32;
             loop {
                 attempts = attempt;
@@ -8375,11 +8377,12 @@ impl Evaluator<'_> {
                     {
                         clock += 1;
                         acted_at[stage_index] = clock;
+                        raised_at = self.state.error_trace.origin(&error);
                         raised = Some(shell_error_record(&error));
                         break;
                     }
                     other => other
-                        .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?,
+                        .map_err(|error| self.stage_error(workflow, stage, "action", error))?,
                 };
                 let action = if let Some(ty) = stage.output().ty.clone() {
                     // The value is the stage's output: it must have the
@@ -8398,7 +8401,7 @@ impl Evaluator<'_> {
                             break;
                         }
                         Err(error) => {
-                            return Err(workflow_callback_error(workflow, stage, "action", error))
+                            return Err(self.stage_error(workflow, stage, "action", error))
                         }
                     }
                 } else {
@@ -8414,7 +8417,7 @@ impl Evaluator<'_> {
                         other => other,
                     };
                     parse_workflow_action_result(value)
-                        .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?
+                        .map_err(|error| self.stage_error(workflow, stage, "action", error))?
                 };
                 clock += 1;
                 acted_at[stage_index] = clock;
@@ -8596,7 +8599,7 @@ impl Evaluator<'_> {
                 Some(error) => {
                     evidence = WorkflowEvidence {
                         satisfied: false,
-                        summary: raised_summary(&error),
+                        summary: raised_summary(&error, raised_at.as_deref()),
                         references: Vec::new(),
                     };
                     Some(error)
@@ -8772,9 +8775,9 @@ impl Evaluator<'_> {
             WorkflowEvidenceSource::Handler(handler) => {
                 let value = self
                     .invoke_workflow_handler(handler, context)
-                    .map_err(|error| workflow_callback_error(workflow, stage, phase, error))?;
+                    .map_err(|error| self.stage_error(workflow, stage, phase, error))?;
                 parse_workflow_evidence(value)
-                    .map_err(|error| workflow_callback_error(workflow, stage, phase, error))
+                    .map_err(|error| self.stage_error(workflow, stage, phase, error))
             }
             WorkflowEvidenceSource::FileNonempty { path } => {
                 let target = self.resolve_script_path(path).map_err(|error| {
@@ -8893,9 +8896,23 @@ impl Evaluator<'_> {
     ) -> Result<WorkflowActionResult, ShellError> {
         let value = self
             .invoke_workflow_handler(handler, context)
-            .map_err(|error| workflow_callback_error(workflow, stage, phase, error))?;
+            .map_err(|error| self.stage_error(workflow, stage, phase, error))?;
         parse_workflow_action_result(value)
-            .map_err(|error| workflow_callback_error(workflow, stage, phase, error))
+            .map_err(|error| self.stage_error(workflow, stage, phase, error))
+    }
+
+    /// An error a stage's code raised, reported as the stage's error; the
+    /// lines it left inside the stage stay in its trace.
+    fn stage_error(
+        &mut self,
+        workflow: &Workflow,
+        stage: &WorkflowStage,
+        phase: &str,
+        error: ShellError,
+    ) -> ShellError {
+        let reported = workflow_callback_error(workflow, stage, phase, error.clone());
+        self.state.error_trace.follow(&error, &reported, &stage.name);
+        reported
     }
 
     fn invoke_workflow_handler(
@@ -9011,7 +9028,7 @@ impl Evaluator<'_> {
         if let Some(validate) = &validated {
             let problems = self
                 .run_validate_for(validate, value.clone(), &format!("stage `{}`", stage.name))
-                .map_err(|error| workflow_callback_error(workflow, stage, "validate", error))?;
+                .map_err(|error| self.stage_error(workflow, stage, "validate", error))?;
             if !problems.is_empty() {
                 let mut summary = format!(
                     "validate= found problems with the returned {shown}: {}",
@@ -17221,9 +17238,10 @@ fn workflow_error(message: impl Into<String>) -> ShellError {
     stone_error("workflow", message)
 }
 
-/// `the stage body raised ValueError: edit failed`, for the report and for
-/// the stage the workflow goes back to (`step.returned.summary`).
-fn raised_summary(error: &Value) -> String {
+/// `the stage body raised ValueError: edit failed (line 12: raise ...)`,
+/// for the report and for the stage the workflow goes back to
+/// (`step.returned.summary`).
+fn raised_summary(error: &Value, at: Option<&str>) -> String {
     let message = match error {
         Value::Record { val, .. } => match val.get("message") {
             Some(Value::String { val, .. }) => val.clone(),
@@ -17232,7 +17250,13 @@ fn raised_summary(error: &Value) -> String {
         _ => String::new(),
     };
     bounded_text(
-        &format!("the stage body raised {}: {message}", error_record_type(error)),
+        &match at {
+            Some(at) => format!(
+                "the stage body raised {}: {message} ({at})",
+                error_record_type(error)
+            ),
+            None => format!("the stage body raised {}: {message}", error_record_type(error)),
+        },
         1_024,
     )
 }
@@ -27634,16 +27658,22 @@ emit({
             json_value!({
                 "locates": 3,
                 "fixes": 3,
+                // The summary says which line of the body raised it.
                 "seen": [
-                    "the stage body raised ValueError: edit failed",
-                    "the stage body raised ValueError: edit failed"
+                    "the stage body raised ValueError: edit failed (line 14: raise ValueError(\"edit failed\"))",
+                    "the stage body raised ValueError: edit failed (line 14: raise ValueError(\"edit failed\"))"
                 ]
             })
         );
         assert_eq!(value["returned_type"], json_value!("ValueError"));
         assert_eq!(
             value["stuck"],
-            json_value!([false, "b", "failed", "the stage body raised ValueError: never works"])
+            json_value!([
+                false,
+                "b",
+                "failed",
+                "the stage body raised ValueError: never works (line 25: raise ValueError(\"never works\"))"
+            ])
         );
 
         // Without on_fail the error still ends the program, and says so.

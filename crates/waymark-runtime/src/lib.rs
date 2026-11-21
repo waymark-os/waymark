@@ -1396,6 +1396,23 @@ emit(first(map(lambda row: row["name"], dirs)))"#,
             ])
         );
 
+        // An error inside a stage body names the stage's line (and the
+        // helper's), not only the `workflow_run` line.
+        let response = guest.command_response(
+            "class Found(Record):\n    target: str\n\ndef first_key(d):\n    return d[\"k\"]\n\nworkflow task:\n    stage locate(goal=\"find\", output=Found):\n        seen = {}\n        target = first_key(seen)\n        return Found(target=target)\n\nreport = workflow_run(task)\n",
+        );
+        assert_eq!(response["error"]["type"], json!("KeyError"));
+        assert_eq!(
+            response["error"]["trace"],
+            json!([
+                {"file": "<program>", "line": 13, "code": "report = workflow_run(task)"},
+                {"file": "<program>", "line": 10, "code": "target = first_key(seen)", "function": "stage locate",
+                 "values": {"seen": "{}"}},
+                {"file": "<program>", "line": 5, "code": "return d[\"k\"]", "function": "first_key",
+                 "values": {"d": "{}"}},
+            ])
+        );
+
         // A handled error leaves no trace behind: the next error's trace is
         // its own.
         let response = guest.command_response(
