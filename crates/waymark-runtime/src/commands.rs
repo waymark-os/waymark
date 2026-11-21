@@ -160,10 +160,35 @@ report = workflow_run(workflow("build", build_artifact))"#,
     },
     StoneHelpEntry {
         name: "stage",
-        signature: r#"@stage(evidence: workflow_evidence_spec | callable, name: str? = None, goal: str? = None, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, max_actions: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None)
+        signature: r#"@stage(evidence: workflow_evidence_spec | callable, name: str? = None, goal: str? = None, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, max_actions: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None, output: type? = None, validate: callable? = None)
 def name(step): ... -> workflow_stage"#,
-        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure. on_fail=\"build\" sends the workflow back to the earlier stage `build` when this stage's evidence stays unsatisfied or its body raises an error, at most max_returns times (1 to 8); that stage then runs again with step.returned holding the failed stage, its evidence summary, and its last outcome. when=f calls f(step) when the stage is reached and skips the stage on False.",
+        use_when: "Declare a named evidence-gated workflow stage with its action body directly below the decorator. inputs=[\"inspect\"] imports all findings from an earlier stage; inputs={\"inspect\": {\"source_layout\": \"path\"}} statically checks and projects selected fields into step.stage_outputs. Use checkpoint=\"workspace\" for workspace plus memory, checkpoint=\"forkable\" for an attempt-scoped reconstructable tool environment, or checkpoint=\"repairable\" when a verified frontier must survive a late harness failure. on_fail=\"build\" sends the workflow back to the earlier stage `build` when this stage's evidence stays unsatisfied or its body raises an error, at most max_returns times (1 to 8); that stage then runs again with step.returned holding the failed stage, its evidence summary, and its last outcome. when=f calls f(step) when the stage is reached and skips the stage on False. output=R makes a stage written as code hand on a value: its body returns an R, the returned value is its gate (with validate=f returning a list of problems, empty when acceptable; evidence= and `ensure` lines are then optional), and in a `workflow` block a later stage that lists it in inputs= reads the value under the stage's name, typed R, so the before-run check knows its fields. step.previous is the value the stage returned when it last ran (None the first time); after a go-back, step.returned.outcome is the value the failed stage returned; report.outputs.<stage> is each stage's last value.",
         examples: &[
+            r#"class Located(Record):
+    files: list[str]
+
+class Verdict(Record):
+    problems: list[str]
+    round: int
+
+def no_problems(verdict):
+    return verdict.problems
+
+workflow fix_loop:
+    stage locate(goal="the files to change", output=Located):
+        return Located(files=["a.py", "b.py"])
+
+    stage fix(goal="edit the files", inputs=["locate"]):
+        note = "first try" if step.returned is None else step.returned.summary
+        write_text("fix.txt", str(len(locate.files)) + " files; " + note)
+        ensure file_nonempty("fix.txt")
+
+    stage verify(goal="the fix holds", inputs=["fix"], output=Verdict, validate=no_problems, on_fail="fix", max_returns=2):
+        n = 1 if step.previous is None else step.previous.round + 1
+        return Verdict(problems=[] if n >= 2 else ["not yet"], round=n)
+
+report = workflow_run(fix_loop)
+emit({"ok": report.ok, "rounds": report.outputs.verify.round, "fix": read_text("fix.txt")})"#,
             r#"def repair_artifact(step):
     return run(["sh", "-c", "printf ready > artifact.txt"])
 
@@ -201,15 +226,17 @@ emit({
             "Stage advancement still depends only on evidence, never the action ok field.",
             "A checkpoint is created only after fresh satisfied evidence; an already-satisfied stage is not checkpointed again.",
             "on_fail must name an earlier stage of the same workflow that has no when=; a mistake is rejected before the program runs. Going back does not undo workspace changes.",
-            "when= must return True or False. A skipped stage exports no findings, so a later stage that names it in inputs finds no entry for it in step.stage_outputs.",
+            "when= must return True or False. A skipped stage exports no findings, so a later stage that names it in inputs finds no entry for it in step.stage_outputs, and the value of a skipped stage with output= is None.",
+            "A stage with output= must return a value of that type on every path; a body that ends without one, or returns another type, is an error of the stage (it goes back with on_fail=, otherwise the workflow stops). It cannot be an agent_loop() stage, and command_succeeded() without a command does not fit it, since its body returns the record, not a command result.",
+            "Hand values between stages with output= and inputs=, not a top-level dict the stages change: the before-run check sees the first and warns about the second.",
             "Forkable checkpoints fail closed when the attempt uses an attached or mutable provider root; preserve setup in an immutable image or wait for a mutable snapshot provider.",
         ],
         aliases: &[],
     },
     StoneHelpEntry {
         name: "workflow_stage",
-        signature: r#"workflow_stage(name: str, evidence: callable, action: callable, inputs: list[str] | record = [], repair: callable? = None, max_attempts: int = 1, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None) -> workflow_stage"#,
-        use_when: "Define one typed stage whose action may run only within a bounded evidence-check and optional repair cycle. inputs names at most eight earlier stages. A list imports all declared findings; a record maps each producer to selected field-kind pairs that are checked before execution and projected into step.stage_outputs. on_fail, max_returns, and when work as in @stage.",
+        signature: r#"workflow_stage(name: str, evidence: callable, action: callable, goal: str? = None, inputs: list[str] | record = [], agent_loop: bool = False, repair: callable? = None, max_attempts: int = 1, max_actions: int = 0, checkpoint: str = "none", on_fail: str? = None, max_returns: int = 1, when: callable? = None, output: type? = None, validate: callable? = None) -> workflow_stage"#,
+        use_when: "Define one typed stage whose action may run only within a bounded evidence-check and optional repair cycle. inputs names at most eight earlier stages. A list imports all declared findings; a record maps each producer to selected field-kind pairs that are checked before execution and projected into step.stage_outputs. on_fail, max_returns, when, output, and validate work as in @stage; with output=R the action returns an R, evidence= is optional, and a later action reads the value with stage_output(name).",
         examples: &[
             r#"stage = workflow_stage(
     "artifact",
@@ -241,6 +268,30 @@ plan = workflow("build-and-check", build_stage, verify_stage)"#],
         avoid: &[
             "Do not place workflows inside ordinary JSON/data records; pass them as first-class function arguments.",
             "Stages run in order. A stage's on_fail= can send the workflow back to an earlier stage and when= can skip a stage; parallel and cross-attempt stages are not implied.",
+        ],
+        aliases: &[],
+    },
+    StoneHelpEntry {
+        name: "stage_output",
+        signature: r#"stage_output(name: str) -> the stage's output= type, or None"#,
+        use_when: "While a workflow runs, read the value an earlier stage with output= returned. In a `workflow` block you rarely call it: a stage that names an earlier stage with output= in inputs= has a local of that stage's name holding the value, typed by its output=, so the before-run check knows its fields.",
+        examples: &[r#"class Located(Record):
+    files: list[str]
+
+workflow demo:
+    stage locate(goal="the files to change", output=Located):
+        return Located(files=["a.py"])
+
+    stage count(goal="how many files", inputs=["locate"], output=Located):
+        same = stage_output("locate")
+        return Located(files=locate.files + same.files)
+
+report = workflow_run(demo)
+emit(report.outputs.count.files)"#],
+        avoid: &[
+            "Outside a running workflow it is an error; after workflow_run read report.outputs.<stage> instead.",
+            "It gives None for a stage that has not completed in this run, or that when= skipped.",
+            "The value is the stage's own record, not a copy: return a new record from a later stage rather than changing it.",
         ],
         aliases: &[],
     },

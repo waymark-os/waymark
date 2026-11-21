@@ -2083,6 +2083,649 @@ letting an error in a stage with `max_attempts` above 1 use up an attempt
 instead is open (the earlier decision sends an error only back along
 `on_fail`). Scripts and rows: scratchpad `e19/`.
 
+**A staged workflow written by Opus (2026-11-18).** Claude Opus 5.5 (the
+coding agent, not a writer prompt) rewrote the best plain workflow of the
+first Opus experiment as five stages: `locate`, `baseline` and `repro` as
+record stages (the reproduction is attempted up to three times and the
+fix proceeds without it), `fix` (edits validated against the file before
+they are applied, the model asked again otherwise; a fix that does not
+compile counts as a failed attempt; nothing in a body raises), and
+`verify` (the reproduction script now reports correct behaviour and no
+test fails that passed on the unchanged code; otherwise back to `fix`
+with the diff, the problems and the output, up to three times). The best
+patch is kept and emitted when no attempt passes. It passed the before-run
+check on the first draft with no warning. Qwen-flash ran three identical
+copies on the 13 tasks (39 runs, about 7 minutes each):
+
+- Resolved 12 of 39 (31%); no run died.
+- On the 9 tasks the first experiment's Qwen runs also covered, 10 of 27
+  (37%), against 20 of 54 (37%) for the plain Opus workflows. The staged
+  form neither helps nor hurts the resolve rate with the same runner.
+- Going back works mechanically here: 20 runs went back, 8 then passed
+  the gate (in Qwen-written workflows, 1 of 31 and 0 of 33); 2 of those
+  were resolved.
+- A failed gate is reliable: 13 runs ended with the gate failed, none
+  resolved. A passed gate is not: 26 passed, 12 resolved, because the
+  reproduction script tests what the runner thinks the issue is.
+- The reproduction script showed the bug in 26 runs (10 resolved);
+  without one, 2 of 13 were resolved.
+
+So a workflow written by a strong author reaches the same ceiling as
+Qwen's best workflows (35%) and the plain Opus ones: with a fixed runner
+the ceiling is the runner's. What the author adds is that every run
+reaches the fix. Scripts and rows: scratchpad `e20/`.
+
+The same workflow run by Haiku 5.5 (two copies, 26 runs) was meant to
+test the two claims Qwen could not settle, since Qwen rarely fixes
+anything:
+
+- Going back, given a runner that can fix: 14 runs went back, 8 then
+  passed the gate, and 4 of those were resolved by the patch of a later
+  round (with Qwen, 2). Two more were resolved by the best patch kept from
+  an earlier round. Without going back, 11 of 26 would have been resolved
+  instead of 15. This is the value of retrying with the failure in hand,
+  which the plain workflow's own loop also had, not of stages as such.
+- A failed gate: 6 runs, 2 of them resolved. Both are the same SymPy task,
+  whose real fix changes behaviour an existing test asserts (the hidden
+  tests update that test), so "nothing that passed before fails" rejects
+  a correct fix. A passed gate: 20 runs, 13 resolved.
+- Resolved 15 of 26 (58%), no run died; the plain workflow it was
+  rewritten from resolved 16 of 26 with Haiku.
+
+A failed gate is therefore strong evidence but not proof: it misses the
+issues whose fix is meant to change tested behaviour. Scripts and rows:
+scratchpad `e21/`.
+
+**A root-cause step (2026-11-18).** Reading the failed patches of the two
+runs above against the real fixes: no run misread the task, and the
+files located were nearly always right. Qwen's failures were mostly a
+wrong cause inside the right file (fixing the symptom); the rest were
+fixes that must touch many places or make a choice the issue does not
+state. Three changes to the Opus-rewritten workflow test this, Qwen-flash
+again, 13 tasks by three copies:
+
+- A `diagnose` record stage after `repro`: a small tracer runs the
+  reproduction script and lists the repository functions it calls, in
+  call order; the model picks suspects from that list, reads their code,
+  and returns a typed `Diagnosis` (cause file and function, mechanism,
+  change needed, and a `Literal` root-cause kind) whose cause must be one
+  of the traced functions. `fix` receives it as a named input.
+- A fix that changes the reproduction's error, with no test regressed, is
+  kept as the starting point of the next round instead of reverted.
+- After an edit, lines in the same file that still hold the replaced
+  token are shown and the model may edit them too.
+
+Results:
+
+- Resolved 18 of 39 (46%), against 12 of 39 without these steps and 15 of
+  26 for Haiku; no run died. The gains are on three tasks: the Sphinx
+  prolog task 0 to 3 (the diagnosis named the right function in all three
+  runs), scikit-learn 0 to 2, xarray 1 to 2.
+- The diagnosis named a function the real fix changes in about 28 of 37
+  runs, and the right file in about 33. The misses are mostly the ones
+  where the reproduction did not show the bug, so the trace came from a
+  run that did not fail.
+- Keeping progress fired in 2 runs (both scikit-learn), both resolved.
+- The other-places step offered sites in 9 runs and the model used them in
+  2 (the SymPy subclassing task, 31 and 7 extra edits). Those edits broke
+  existing tests, so the best patch kept was the one-place fix.
+- The model's root-cause kind was "one place" in every run, including the
+  tasks whose real fix changes 26 functions. A self-reported kind carries
+  no information here; dispatching on it would have done nothing.
+
+So naming the cause from a trace of the failing run is what helped; the
+remaining failures are fixes that span many places or need an unstated
+choice. Scripts and rows: scratchpad `e22/`.
+
+**Can a workflow tell a many-place fix in advance? (2026-11-19).** Four of
+the 13 tasks have real fixes that change three or more functions or two or
+more files: SymPy subclassing (24 functions, the same small change), the
+Django delete query (3 functions), the Sphinx toctree (6 functions, 3
+files), and the pytest path case (6 functions, 2 files). On the 104 runs of
+the last three trials, offline, nine signals from the code and the run
+were scored against that split. Always guessing "one place" is right 69%
+of the time. No signal does much better:
+
+- References to the edited or diagnosed function: up to 82%, but only
+  through common names (`setup`, `collect`) that happen to sit on the
+  many-place side; one-place `fit` has 1,572.
+- Other lines still holding the replaced name: catches the SymPy task
+  (20 places found, no one-place run that high) and nothing else.
+- Tests broken by a fix round, or a reproduction that now crashes: more
+  frequent on one-place tasks (pytest 7205 8 of 8, SymPy HNF 7 of 8). A
+  broken test means a wrong fix, not an incomplete one.
+
+The repeated-change kind can be found from the code; the coordinated kind
+cannot, because the runs edit one function and the other places leave no
+trace. The issue text separates them better: three of the four
+many-place issues ask for new or changed behaviour (an optimisation, a
+feature request, subclassing support), and none of the nine one-place
+issues does; they report a crash or a wrong value. The fourth is a
+regression ("5.1.1 works fine"), where the change that caused it is in
+the history. Not yet measured: whether a model asked that question about
+the issue (rather than about the fix) answers it reliably. Script:
+scratchpad `e22/spread.py`.
+
+Reading the four real fixes, the spread comes from changing an interface
+or a representation (a signature, a helper being replaced, a dictionary
+key, which entries a structure may hold), and the places that must follow
+are its users: callers (SymPy, pytest) or other readers of the same data
+(Sphinx). Abstraction hides those dependencies, which is a common source
+of regressions; the workflow had no step that made them explicit.
+
+**An "understand before changing" step (2026-11-19).** A `understand`
+record stage between `diagnose` and `fix`, replacing the other-places
+step. The program lists the code that depends on the diagnosed function:
+its users across the repository (tests left out; same file only when the
+name is common), the functions it calls that ran, and other code using
+the same attributes or string keys. The model returns a typed
+`Understanding`: what the function does, what callers can rely on
+(signature, return, state set, raises), who relies on what, the planned
+change, whether it breaks an assumption, and the listed places that must
+also change (validated against the listing). `fix` receives the summary
+and the code of those places. Qwen-flash, 13 tasks by three copies:
+
+- Resolved 16 of 39, against 18 of 39 without it: no gain; the per-task
+  differences (scikit-learn 2 to 0, xarray 2 to 3, Sphinx prolog 3 to 2)
+  are within run-to-run noise.
+- The listing found the dependents: the 16 users of `_af_new` (12 of the
+  real fix's 24 functions), the 3 callers of `unique_path` (exactly the
+  real fix's places in that file).
+- The model named places to change only on SymPy (16 named, 12 real; the
+  fix edited 11 functions, 8 real). Those edits broke existing tests for
+  two or three rounds; the final patches still fail the hidden tests.
+- On pytest 5840 the model wrote that the change breaks what the callers
+  rely on in 2 of 3 runs, then named at most one caller and edited only
+  the helper. On the nine one-place tasks it named nothing, correctly.
+- Sphinx 10673 was resolved in 2 of 3 runs by editing one function: the
+  hidden test needs only part of the real fix.
+
+So the program can surface the dependencies cheaply and Qwen's summaries
+of them are accurate, but Qwen rarely acts on them: a coordinated change
+is where the runner's limit now sits. Scripts and rows: scratchpad `e23/`.
+
+**Holding the model to its own statement (2026-11-20).** Two checks
+added: an `Understanding` that says the change breaks an assumption must
+name places (the validator asks again otherwise), and `verify` sends the
+run back when a named place was not edited (comparing the diff's changed
+lines with each place's span in the unchanged code); when that is the only
+problem the change is kept and the next round adds the missing places,
+with their current code shown as short excerpts. The first smoke run
+showed why the excerpts matter: with whole functions under a size cap,
+the last six places in SymPy's 2,800-line file were never shown, so the
+model could not edit them.
+
+- Resolved 16 of 39 (18 and 16 for the two previous versions): no change.
+- The checks fired in 3 runs: the model said nothing breaks in 36. Where
+  they fired, the fix ended up editing every named place.
+- SymPy, one run: all 15 named uses of `_af_new` changed, nearly the real
+  fix; the hidden subclass test still fails on one hard-coded
+  `Perm(...)` in `__new__`, which is not a use of `_af_new` but shares
+  the same assumption (the class is fixed). The four other hidden
+  failures on this task in every run are a cascade: the hidden test
+  swaps the module's `Permutation` for a subclass and restores it only
+  if it passes.
+- pytest 5840, one run: both named callers of `unique_path` edited, but
+  with `realpath()`, which keeps the casing bug; the real fix keys the
+  cache by `Path.resolve()`.
+
+The checks do what they say; the remaining misses are in what the change
+is (a shared assumption broader than one function's users, a wrong
+replacement), not in where it goes. Scripts and rows: scratchpad `e24/`.
+
+### 5.13 Gaps Found Writing A Harness In Stone (Proposed 2026-11-20, Not Built)
+
+**Source.** The SWE workflows of 5.12 (the Opus-written staged workflow,
+then the root-cause, understand, and check versions), written and debugged
+over 2026-11-17 to 2026-11-20. The last version is 1,087 lines of Stone.
+The list below is what that program had to do by hand, and what the
+hand-written code cost: bugs that went unnoticed, code that is fragile,
+or code that was hard to change. Syntax and the type rules are not on
+the list: Opus, Haiku, and Qwen wrote workflows without trouble in the
+2026-11-12 to 2026-11-14 trials, Haiku and Qwen ran these ones, and the
+2026-11-11 study found unfamiliar syntax was not the blocker.
+
+None of these gaps explains the 16 to 18 of 39 alone; that ceiling is the
+runner model's (5.12). They bear on how reliably and cheaply a harness can
+be written, and two of them (3 and 4) bear on why the closest misses
+missed.
+
+**1. Stages share one untyped dictionary.** Stages pass data through a
+global `state` dict: 130 `state["..."]` reads and writes in the last
+version. A stage's `inputs=` carries data only from a model-driven stage
+(`agent_loop()`), whose recorded findings (text, path, file, or command)
+reach the consumer in `step.stage_outputs`. A stage written as code has
+no way to hand on a value, so `inputs=` there only orders stages. `fix` reads `state["must"]`, `state["must_code"]`, `state["todo"]`,
+`state["contract"]`, any of which an earlier stage may or may not have set
+(each has a default so the program runs either way). The before-run
+check sees none of it. One unnoticed bug of this kind: the `understand`
+stage's count of listed data uses was wrong until it got its own
+counter.
+
+Proposal: a stage declares the record type it hands on and returns one;
+a later stage that names it in `inputs=` reads it typed. The before-run
+check confirms that every value a stage reads has a producer, with the
+producer's type, including the values a go-back edge (5.11) delivers.
+This is a name-and-type check, in line with the rule that before-run
+checks stay light; nothing about whether the values are right. Design in
+5.14.
+
+**2. What the model sees is cut by hand, silently.** Each model input is
+assembled from pieces and trimmed with `clip()` (19 calls) and character
+caps. In the first smoke run of the check version, a 14,000-character cap
+on the code of the places to change meant the last SymPy places were
+never shown; the model could not edit them, and nothing said so. It was
+found by reading the run's outputs. `model.last.inputs` records what was
+sent, not what was dropped.
+
+Proposal: a context value built from labelled pieces, each with a
+priority and an optional `required` flag, and a size limit. Fitting it
+records what was trimmed or dropped (piece, original size, kept size) in
+`model.last`, and raises a recoverable error when a required piece does
+not fit. The runtime already renders `inputs=` the same way every time
+(5.9); this adds the budget and the record of what was left out.
+
+**3. Code facts are rebuilt from text.** About 160 lines find a function's
+span by indentation, the function around a line, the names a body calls
+or reads, and the code using a name (`git grep -w`, with a fallback to the
+same file past 60 hits). Which functions ran comes from a Python profiler
+embedded as a string and its JSON output. This is the most fragile part of
+the program, and the SymPy miss in 5.12 sits here: the listing followed
+uses of `_af_new`, while the one unfixed line uses the class by name.
+
+Proposal: builtins that return typed code facts: definitions in a file,
+the definition around a line, references to a name (with the kind of
+use: call, attribute, import), callers, and the functions that ran under a
+command. They go behind an adapter (a parser or language server per
+language) so the default `waymark` build stays light; Stone sees only the
+typed results. This is a library gap rather than a language one, but it is
+the largest one.
+
+**4. Looking around is all or nothing per stage.** Every version is a
+fixed pipeline: each model call answers what the program chose to show
+it, so the model could not ask to see what else uses `Perm`. Stone has a
+model-driven stage (`agent_loop()`, with `max_actions` and the visible
+controller in `examples/scripts/standard_stage_agent.stone`), but it must
+be the stage's only action, and what it hands on is findings of four
+kinds (text, path, file, command), not a typed answer such as an
+`Understanding`. A code stage cannot run a short look-around in the
+middle and continue with a typed result; writing that loop by hand (a
+union of action records, see `help("model.ask")`) means managing the
+history, dispatch, step limit, and budget itself.
+
+Proposal: a bounded look-around callable inside a code stage: given a
+list of Stone functions as the model's tools, a step limit, and an output
+type, run the loop and return a checked value of that type, each step
+traced like any model call. It should share the controller with
+`agent_loop()` rather than be a second loop. Tools are ordinary Stone
+functions, so their effects and provenance labels (5.10) apply unchanged.
+
+**5. Try, keep, or undo an edit by hand.** "Keep the progress", "best
+patch so far", and "undo this round" are strings of `git diff` output and
+`git checkout` calls. This is not a missing feature: `snapshot()` with
+`diff(since=)`, and `env_checkpoint` / `env_restore_checkpoint` in Gateway
+mode, already cover it, and a stage can declare `checkpoint=`. The
+Opus-written workflow used git, and the later versions kept it. The gap
+is that a writer does not find them: the workflow guide and the
+`help("stage")` text do not point to them for keep-or-undo.
+
+Proposal: say so in the guide and in `help`, with a short keep-the-best
+example; check that the Gateway checkpoints fit a SWE container run.
+
+**6. Smaller items.**
+
+- Budget checks are scattered (`if calls_left() >= 12` before each
+  optional step, built on `model.remaining`). A stage cannot reserve calls
+  for later stages. A per-stage share of `model.limit` would remove the
+  guesswork.
+- A claim the model makes cannot be checked later without hand-written
+  state. Checking "you named 15 places; did the fix edit them?" took four
+  new state fields (`spans`, `missing`, `todo`, `words`) and a helper. A
+  record field could declare a check to rerun at a named later gate. This
+  is a run-time check, not a proof; of the six, it is the least settled.
+
+**Order proposed.** 1 and 2 first: both are small, sit in the language and
+runtime, and would have caught the two silent bugs this work actually hit.
+Then 3 and 4 together, which touch why the near-misses missed. 5 is a
+documentation fix and can go any time. 6 last.
+
+### 5.14 Typed Hand-Off Between Stages (Built 2026-11-20)
+
+Gap 1 of 5.13. Proposed and built on 2026-11-20; the owner took the three
+proposed answers to the open questions (below), and "As built" at the end
+records where the build differs from this proposal. The user-facing
+description is "Handing Values Between Stages" in
+`STONE_TYPED_WORKFLOWS.md`; the runner is `run_workflow` in
+`stone_eval.rs`, the block lowering is `expand_workflow_block_syntax` in
+`stone_ast.rs`, the before-run wiring check is `stone_workflow_check.rs`,
+and the record field check is `stone_typecheck.rs`.
+
+**What exists.** A stage lists earlier stages in `inputs=`. What reaches it,
+in `step.stage_outputs`, is the findings that a model-driven stage
+(`agent_loop()`) recorded under `decision_recorded(resolved={...})`: each
+finding has a kind (text, path, file, or command), a state, a value, and
+its basis. A consumer may select fields and kinds
+(`inputs={"inspect": {"toolchain": "command"}}`), and the before-run check
+rejects a field or kind the producer does not declare. A stage written as
+code records no findings, so it hands on nothing. A code stage's return
+value goes to its gate: `return run(cmd)` lets `ensure
+command_succeeded()` judge that command.
+
+**What the SWE workflow did instead.** A module-level `state` dict with 31
+keys, created before the workflow and changed by every stage body (130
+reads and writes). Each stage's gate is `ensure file_nonempty(...)` on a
+file the body writes only to satisfy the gate. The program reads
+`state["best_patch"]` after `workflow_run` to keep the best round. Three
+costs:
+
+- The before-run check sees no data flow, so a value read before any stage
+  sets it, a misspelt key, or a key whose meaning changed between versions
+  fails quietly (each key has a default, so the program runs).
+- The gate checks a side file, not what the stage produced. A stage that
+  wrote its file and set half its keys passes.
+- What a later stage sent back (verify to fix) and what a stage carries
+  across its own rounds (notes, best patch, rounds) go through the same
+  dict as everything else, with no record of which stage wrote what.
+
+**Proposal.** Three pieces, each lowering to the existing kernel.
+
+1. *A stage declares what it hands on.* `output=R` names a record class
+   (or a union of records). The body ends by returning an `R`. Returning
+   the answer of `model.ask(..., output=R)` directly is the common case.
+2. *A consumer reads its inputs by stage name.* Inside a stage whose
+   `inputs=` names `locate`, the name `locate` holds the value `locate`
+   last returned, typed `R`. The lowering binds it as a local annotated
+   with `R`, so the existing field check already reports
+   `locate.src_filez` before the run, with the record's real fields.
+3. *The value is the gate.* For a stage with `output=`, the returned value
+   must match `R` (the same check and problem paths as `model.ask`), and an
+   optional `validate=f` returns a list of problems, as in `model.ask`.
+   Both together are the stage's gate; further `ensure` lines are
+   allowed, not required. A failed check is a failed attempt: it counts
+   against `max_attempts`, and with `on_fail=` it sends the workflow back,
+   with the problems as the gate's summary.
+
+Three values complete the picture, all from records the runtime already
+keeps:
+
+- `step.returned.outcome` in the stage gone back to holds the value the
+  failed stage returned. When exactly one stage can send the workflow back
+  to this one, its type is that stage's `output=`; otherwise it is unknown
+  to the check.
+- `step.previous` is the value this stage's body returned the last time it
+  ran (gate held or not), or None the first time. It replaces state a
+  stage keeps across its own rounds.
+- `report.outputs.<stage>` after `workflow_run` is each stage's last
+  returned value, so a program can keep the best round when the workflow
+  ends failed.
+
+A model-driven stage keeps its findings as they are; `output=` is for code
+stages. Unifying the two (findings as one record type) is left for later.
+
+**Example.** From the SWE workflow (5.12), shortened:
+
+```stone
+class Located(Record):
+    src_files: list[str]
+    test_files: list[str]
+    terms: list[str]
+
+class Verdict(Record):
+    problems: list[str]
+    keep: bool          # keep this change and build on it
+    note: str           # what the next fix round should know
+    score: int
+    patch: str
+
+def check_verdict(v):
+    return v.problems   # an empty list means the gate holds
+
+workflow solve:
+    stage locate(goal="the files the issue is about", output=Located):
+        ...
+        return Located(src_files=src, test_files=tests, terms=terms)
+
+    stage diagnose(goal="the root cause", inputs=["locate", "repro"], output=Diagnosis):
+        listing = functions_that_ran(repro.script, locate.src_files)
+        return model.ask(DIAGNOSE_PROMPT, output=Diagnosis, inputs={"issue": PROBLEM, "functions": listing})
+
+    stage fix(goal="edits that apply and compile", inputs=["locate", "diagnose", "understand"], output=Fix):
+        notes = [] if step.previous is None else step.previous.notes
+        if step.returned is not None:
+            notes = notes + [step.returned.outcome.note]   # typed Verdict
+        ...
+
+    stage verify(goal="the bug is gone and nothing that passed now fails", inputs=["fix", "baseline", "understand"],
+                 output=Verdict, validate=check_verdict, on_fail="fix", max_returns=3):
+        ...
+        return Verdict(problems=problems, keep=keep, note=note, score=score, patch=git_diff())
+
+report = workflow_run(solve)
+if not report.ok:
+    keep_best(report.outputs.verify)
+```
+
+No module-level dict, no gate files; each stage states what it needs and
+what it gives.
+
+**Before-run checks.** All are lookups on declared names and types, per
+the rule that before-run checks stay light.
+
+- `output=` names a record class or union defined in the program.
+- A stage with `output=` has a `return` with a value; a `return S(...)`
+  of a different record class is rejected, naming both.
+- A stage with `output=` cannot use `ensure command_succeeded()` without a
+  command: its return value is now the output, not a command result.
+- A name in a stage body that is an earlier stage with `output=` but is
+  missing from `inputs=` is rejected with "add it to inputs=" (only when
+  no other binding of that name is visible).
+- A stage name that clashes with a top-level function or variable is
+  rejected when another stage takes it as input.
+- An input from a stage with `when=` is typed `R | None`; the existing
+  warning about a skipped producer stays.
+- Field reads on inputs, `step.previous`, and `step.returned.outcome` (when
+  its type is known) go through the existing record field check.
+- Optional (open question 3): warn when a module-level dict or list is
+  changed in one stage body and read in another, pointing to `output=` and
+  `inputs=`.
+
+**Run time.**
+
+- The returned value is checked against `R` before the gate's other
+  `ensure` lines run; `validate=` runs after the type check.
+- The runner keeps each stage's last returned value next to its findings.
+  A stage that runs again replaces it; the existing rule that a stage whose
+  input acted again must act again is unchanged.
+- A consumer gets the value; changing it in the consumer does not change
+  what another stage sees.
+- The stage report carries a bounded copy of the output (strings clipped,
+  lists capped), so later analysis need not depend on `emit` fields chosen
+  by hand. Provenance labels (5.10) stay on the value; a model's answer
+  returned as a stage output stays labelled as from the model.
+- A stage `checkpoint="workspace"` includes the stage outputs.
+
+**Not in scope.** No check that a value is right beyond its type and
+`validate=`; no flow analysis of module-level state; no change to
+model-driven stages.
+
+**Open questions.**
+
+1. Read inputs by bare stage name (`locate.src_files`, as above) or
+   through the context (`step.inputs.locate.src_files`)? The bare name is
+   shorter and the existing field check covers it with no new typing of
+   `step`; the context form makes clear where the value comes from and
+   cannot clash with other names. Proposed: bare name.
+2. Should a stage with `output=` still need an `ensure` line? Proposed: no;
+   the type and `validate=` are its gate, and requiring a gate file is what
+   produced the `file_nonempty` side files.
+3. Warn on a module-level dict shared across stages? Proposed: a warning,
+   not an error, since some programs legitimately keep a run log.
+
+**As built (2026-11-20).** The three open questions went as proposed: bare
+stage names, no `ensure` needed with `output=`, a warning for a shared
+top-level dict or list. Differences from the proposal above:
+
+- A body that returns no value or a value of another type is an error of
+  the body (with `on_fail=` it goes back, otherwise the program stops), not
+  a failed attempt. The value comes from the program's code, not the model,
+  so a wrong type is a bug in the workflow; this is the rule a function's
+  return annotation already follows. Problems from `validate=` are a gate
+  that does not hold, as proposed.
+- Inputs are bound through a generated function per producer
+  (`__stone_workflow_0_output_locate() -> Located`, which calls the new
+  builtin `stage_output("locate")`), since Stone has no annotated
+  assignment. The type check reads it as any annotated return, and its
+  messages name the stage instead of the generated function.
+- `step.previous`, `step.returned.outcome`, and `report.outputs.<stage>`
+  are the records as returned (the runtime puts them into the stage
+  context and the report after building those as host records; a first
+  version handed back read-only copies, whose nested dicts became records,
+  so a value could not be passed back into a `Verdict(...)`). The before-run
+  check does not know their types; only input names are typed before the
+  run. Typing them would need the check to type `step` per stage.
+- The value is shared, not copied, so its provenance labels stay; the help
+  says to return a new record rather than change one in place.
+- Stage reports do not carry a copy of the value; `report.outputs` does.
+- Stage checkpoints do not include the values yet.
+- `stage_output(name)` is public, for the `@stage` and `workflow_stage(...)`
+  forms, which bind no names.
+- Added after the writer trial below: `step.stage_outputs["locate"]` is
+  the typed value for a listed input stage with `output=` (it was the
+  findings record agent-loop stages fill, so `.files` failed), and
+  `step.<name>` for a name the stage context lacks is rejected before the
+  run, with a hint when the name is an earlier stage. The list of context
+  fields the check uses is kept in step with the runtime by
+  `the_before_run_check_knows_every_stage_context_field`.
+- The admission keyword list for `workflow_stage(...)` lacked `goal`,
+  `inputs`, `on_fail`, `when`, and others the runtime accepted; it now
+  lists them all.
+- An unknown-name error for a stage's value says to add the stage to
+  `inputs=`; the older hint for stage-body variables, "keep it in a
+  top-level dict", now points to `output=` and `inputs=`.
+
+Tests: `stage_output_mistakes_are_rejected_before_the_run`,
+`a_typed_hand_off_is_admitted_without_warnings`,
+`stages_sharing_a_top_level_dict_get_a_warning` (`stone_workflow_check`),
+`a_stage_hands_its_returned_value_to_later_stages`,
+`a_stage_that_returns_the_wrong_type_fails_with_what_it_returned`
+(`stone_eval`), and a block example in `help("stage")`.
+
+**Build and evaluation plan.**
+
+1. Parser and lowering: `output=` and `validate=` on `stage` and `@stage`;
+   input bindings; `step.previous`; `report.outputs`. `help("stage")` and
+   `help("workflow_stage")` updated, `python3
+   host/check_stone_help_examples.py` run; `STONE_TYPED_WORKFLOWS.md`
+   updated in the same change.
+2. Tests on structured values: each before-run rule above; a type mismatch
+   fails the attempt with problem paths; `validate=` problems reach
+   `step.returned.summary` and the value reaches `step.returned.outcome`;
+   a skipped producer gives None; a re-run producer replaces its value;
+   `report.outputs` after a failed workflow.
+3. Port the e24 workflow to typed hand-off. Measure the dict's reads and
+   writes (130 today) and gate files (7 today). Run the three-task smoke
+   test on free Qwen to confirm it behaves the same; this is a check of
+   the port, not a claim about scores.
+4. Writer trial on free Qwen with the updated guide: share of drafts that
+   hand values on with `output=`/`inputs=` rather than a shared dict, and
+   what the before-run check catches. A paid writer run only with
+   approval.
+
+**Port of the e24 workflow (done 2026-11-20).** Each stage returns a
+record (`Located`, `Baseline`, `Reproduction`, `Diagnosed`, `Understood`,
+`FixRound`, `Verdict`). Helpers that read the dict now take parameters.
+`fix` reads the `Verdict` that sent it back from `step.returned.outcome`.
+`verify` carries the best patch and round history forward through
+`step.previous`. After the run the program reads `report.outputs.verify` to
+restore the best patch.
+
+| | e24 | port |
+|---|---|---|
+| Uses of the shared dict | 149 (`state[...]`, `state.get`) | 0 |
+| Files written only for a gate | 7 | 0 |
+| Scratch files written | 13 | 4 (repro script, tracer, two patches) |
+| Lines | 1087 | 1189 (the seven records) |
+
+The port is admitted with no warnings. A misspelled field of a stage value
+(`understand.must_cod`) and a stage value used without `inputs=` are both
+rejected before the run; in e24 the first would have been a key error at
+run time, and the second could not be detected.
+
+Smoke test, free Qwen, one run per task (e24 had three per task):
+
+| Task | e24 (3 runs) | port |
+|---|---|---|
+| astropy-12907 | 3 resolved | resolved, no go-back |
+| pytest-5840 | 0 resolved | not resolved, same 413-byte patch as e24 w01 |
+| sympy-12489 | 0 resolved, went back 3, 0, 3 times | resolved after going back twice |
+
+Nothing died. The go-back path worked through the typed values: the
+`Verdict` named the newly failing tests, `fix` read it, and `verify`'s
+round history (scores 3, 3, 4) came through `step.previous`. One sympy
+success is within run-to-run noise. This shows the port behaves like e24.
+It says nothing about scores.
+
+**Writer trial (e26, done 2026-11-20).** This repeats the e19 trial with
+the same writer (free Qwen flash), the same request, the same 13 tasks and
+the same runner. The only change is the guide: the staged-workflow page now
+teaches `output=`, `validate=`, `inputs=`, `step.previous` and
+`step.returned.outcome`, and the language page and `help()` are current.
+
+Writing:
+
+| | e19 | e26 |
+|---|---|---|
+| Drafts admitted in the end | 10/10 | 10/10 |
+| Admitted on the first draft | 3 | 6 |
+| Stages that return a typed value | 0 of 59 | 55 of 57 |
+| Writes to a shared top-level dict | 190 | 0 |
+| `ensure` lines | 59 | 2 |
+| Drafts using `step.previous` / `step.returned.outcome` | — | 10 / 10 |
+
+Two drafts guessed other ways to read an earlier stage's value:
+`step.stage_outputs["locate"].files` (w07) and `step.detect` (w01). Both
+would have died at run time. The first now works and the second is
+rejected before the run (the bullet "Added after the writer trial" above).
+w01 was then fixed in one repair round, before the runs.
+
+Running, 10 drafts × 13 tasks, one run each, free Qwen flash:
+
+| | e19 | e26 |
+|---|---|---|
+| Resolved | 11/130 | 10/130 |
+| Died | 41 | 47 |
+| Workflow's own check passed | 14 runs, 8 resolved | 10 runs, 7 resolved |
+| Resolved although the check failed | 3 | 3 |
+| Went back at least once | 31 runs, 1 then passed | 28 runs, 0 then passed |
+
+The resolve rate did not change. Typed hand-off changes how values move
+between stages; it does not make the fix stage better at fixing. What did
+change is why runs died. In e19, 18 of the 41 deaths came from the
+hand-written gate record and dict keys (a stage returned a record without
+the boolean field its gate read, or read a key the record lacked). None of
+those happen in e26. The 47 e26 deaths come from different mistakes, and
+most of them are concentrated in three drafts:
+
+| Deaths | Draft | Cause | Catchable before the run? |
+|---|---|---|---|
+| 13 | w05 | `validate=` names a function with no parameter | yes: compare the function's parameter count |
+| 13 | w06 | calls `model.ask` without `output=`, then `get(answer, "edits")` on the text it returns | yes: `ask` without `output=` returns text |
+| 8 | w09 | runs tests from `/testbed/tests`, which only some repositories have | no |
+| 6 | w10 | `json_loads` on the model's text answer: 5 times the text was not JSON, once it was a list where a dict was expected | no; `output=` would have avoided both |
+| 3 | w10 | `Baseline(notes=b.problem)` where `problem` is `None` when the test run completed | yes, if `run_tests` declares `problem` as possibly `None` |
+| 3 | w01, w07 | the model server failed four times in a row | no |
+| 1 | w01 | an edit whose old text occurs twice in the file | no |
+
+w05 and w06 died on every task, and w10 on 9 of 13. Two cheap
+name-and-type checks (the first two rows) would have stopped 26 of the 47
+deaths before anything ran and sent those drafts back to the writer for a
+repair round. One draft, w08, never died but failed every run in its first
+stage: that stage returns `Located(target="")` and is validated by
+`has_target`, so it can never hold. This is a logic error in the draft and
+is not a name or type mistake.
+
+Run data: `scratchpad/e26/` (`results.jsonl`, `pilot.log`, `report.py`).
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

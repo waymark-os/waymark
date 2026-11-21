@@ -522,6 +522,11 @@ pub struct StageDecorator {
     pub max_returns: Option<Expr>,
     /// A one-argument function; `False` skips the stage.
     pub when: Option<Expr>,
+    /// The record type the stage body returns and later stages read.
+    pub output: Option<Expr>,
+    /// A one-argument function given the returned value; it returns the
+    /// list of problems with it (empty when the value is acceptable).
+    pub validate: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -900,6 +905,9 @@ fn expand_workflow_block_syntax(
             index += 1;
             let mut stages = Vec::new();
             let mut stage_bindings = Vec::new();
+            // For each stage so far: its output= type as written, and
+            // whether when= may skip it.
+            let mut stage_outputs: Vec<(String, Option<String>, bool)> = Vec::new();
             while index < lines.len() {
                 let current = lines[index];
                 if current.trim().is_empty() || current.trim_start().starts_with('#') {
@@ -937,6 +945,17 @@ fn expand_workflow_block_syntax(
                     header.push_str(continuation.trim());
                 }
                 let (stage_name, arguments) = parse_stage_header(&header)?;
+                let keywords = stage_header_keywords(&arguments);
+                let keyword = |key: &str| {
+                    keywords
+                        .iter()
+                        .find(|(name, _)| name == key)
+                        .map(|(_, value)| value.as_str())
+                        .filter(|value| *value != "None")
+                };
+                let output_type = keyword("output").map(str::to_string);
+                let conditional = keyword("when").is_some();
+                let input_names = keyword("inputs").map(stage_input_names).unwrap_or_default();
                 if stages.iter().any(|known| known == &stage_name) {
                     return Err(workflow_syntax_error(format!(
                         "workflow `{name}` has duplicate stage `{stage_name}`"
@@ -980,7 +999,7 @@ fn expand_workflow_block_syntax(
                     // Reported once for the whole program, below.
                     continue;
                 }
-                if contracts.is_empty() {
+                if contracts.is_empty() && output_type.is_none() {
                     let elsewhere = if lines.iter().any(|line| {
                         leading_spaces(line).is_ok_and(|indent| indent != 8)
                             && line.trim_start().starts_with("ensure ")
@@ -990,26 +1009,49 @@ fn expand_workflow_block_syntax(
                         ""
                     };
                     return Err(workflow_syntax_error(format!(
-                        "workflow `{name}` stage `{stage_name}` (line {}) has no `ensure` line. Every stage needs a gate, written in the stage block at the stage body's indentation (eight spaces), for example `ensure file_nonempty(path)`.{elsewhere}",
+                        "workflow `{name}` stage `{stage_name}` (line {}) has no `ensure` line. Every stage needs a gate: either output= naming the record type the body returns (the returned value is then the gate, with validate= for more checks), or an `ensure` line written in the stage block at the stage body's indentation (eight spaces), for example `ensure file_nonempty(path)`.{elsewhere}",
                         header_start + 1
                     )));
                 }
 
-                let evidence = format!("all_evidence({})", contracts.join(", "));
+                // A stage with output= and no `ensure` is gated by its value.
+                let evidence = if contracts.is_empty() {
+                    String::new()
+                } else {
+                    format!("evidence=all_evidence({}), ", contracts.join(", "))
+                };
                 let generated = if has_agent_loop {
                     "agent_loop=True"
                 } else {
                     "agent_loop=False"
                 };
                 let decorator = if arguments.trim().is_empty() {
-                    format!("@stage(evidence={evidence}, name={stage_name:?}, {generated})")
+                    format!("@stage({evidence}name={stage_name:?}, {generated})")
                 } else {
                     format!(
-                        "@stage(evidence={evidence}, name={stage_name:?}, {generated}, {arguments})"
+                        "@stage({evidence}name={stage_name:?}, {generated}, {arguments})"
                     )
                 };
                 output.push(decorator, header_start);
                 output.push(format!("def {stage_binding}(step):"), header_start);
+                // Each input from an earlier stage with output= is a local of
+                // that stage's name, typed by the stage's output=.
+                if !has_agent_loop {
+                    for input in &input_names {
+                        if stage_outputs
+                            .iter()
+                            .any(|(known, ty, _)| known == input && ty.is_some())
+                        {
+                            output.push(
+                                format!(
+                                    "    {input} = {}()",
+                                    stage_output_accessor(workflow_index, input)
+                                ),
+                                header_start,
+                            );
+                        }
+                    }
+                }
                 if has_agent_loop {
                     output.push(
                         "    return agent_loop(step)".to_string(),
@@ -1028,12 +1070,34 @@ fn expand_workflow_block_syntax(
                     if !emitted_action {
                         output.push("    pass".to_string(), header_start);
                     }
-                    output.push(
-                        "    return {\"ok\": True, \"kind\": \"stage_action\"}".to_string(),
-                        header_start,
-                    );
+                    // A stage with output= returns its value; falling off
+                    // the end is reported by the runner.
+                    if output_type.is_none() {
+                        output.push(
+                            "    return {\"ok\": True, \"kind\": \"stage_action\"}".to_string(),
+                            header_start,
+                        );
+                    }
                 }
                 output.push(String::new(), header_start);
+                if let Some(ty) = &output_type {
+                    // What later stages read: the value, typed for the
+                    // before-run check, through stage_output().
+                    let optional = if conditional { " | None" } else { "" };
+                    output.push(
+                        format!(
+                            "def {}() -> {ty}{optional}:",
+                            stage_output_accessor(workflow_index, &stage_name)
+                        ),
+                        header_start,
+                    );
+                    output.push(
+                        format!("    return stage_output({stage_name:?})"),
+                        header_start,
+                    );
+                    output.push(String::new(), header_start);
+                }
+                stage_outputs.push((stage_name.clone(), output_type, conditional));
             }
             if stages.is_empty() {
                 return Err(workflow_syntax_error(format!(
@@ -1116,6 +1180,101 @@ fn run_workflow_name(line: &str) -> Result<Option<String>, ShellError> {
         .trim();
     validate_workflow_syntax_identifier(name, "run target")?;
     Ok(Some(name.to_string()))
+}
+
+/// The generated function through which a stage reads an earlier stage's
+/// output (`stone_typecheck` names the stage in messages about it).
+fn stage_output_accessor(workflow_index: usize, stage: &str) -> String {
+    format!("__stone_workflow_{workflow_index}_output_{stage}")
+}
+
+/// A stage header's keyword arguments as written, split at top-level
+/// commas: (keyword, value text). Positional parts are skipped; the
+/// decorator reports them.
+fn stage_header_keywords(arguments: &str) -> Vec<(String, String)> {
+    split_top_level(arguments)
+        .into_iter()
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            let key = key.trim();
+            let simple = !key.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (simple && !value.starts_with('=')).then(|| (key.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+/// The stage names of an `inputs=[...]` list written with string literals;
+/// empty for any other form (a dict of fields, a variable).
+fn stage_input_names(value: &str) -> Vec<String> {
+    let Some(inner) = value
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return Vec::new();
+    };
+    split_top_level(inner)
+        .into_iter()
+        .filter_map(|item| {
+            let item = item.trim();
+            ['"', '\'']
+                .into_iter()
+                .find_map(|quote| {
+                    item.strip_prefix(quote)
+                        .and_then(|rest| rest.strip_suffix(quote))
+                })
+                .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+/// Split at commas outside brackets and strings.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0_i32;
+    let mut quote = None;
+    let mut escaped = false;
+    for character in text.chars() {
+        if let Some(active) = quote {
+            current.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            '(' | '[' | '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                if !current.trim().is_empty() {
+                    parts.push(current.trim().to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
 }
 
 fn stage_header_complete(header: &str) -> bool {
@@ -1510,7 +1669,7 @@ fn lower_function_stage_decorator(
         if !call.arguments.args.is_empty() {
             return Err(unsupported_message(
                 "stage declaration",
-                "@stage(...) accepts only evidence=, name=, goal=, inputs=, agent_loop=, repair=, max_attempts=, max_actions=, checkpoint=, on_fail=, max_returns=, and when= keyword arguments",
+                "@stage(...) accepts only evidence=, name=, goal=, inputs=, agent_loop=, repair=, max_attempts=, max_actions=, checkpoint=, on_fail=, max_returns=, when=, output=, and validate= keyword arguments",
             ));
         }
         let mut evidence = None;
@@ -1525,6 +1684,8 @@ fn lower_function_stage_decorator(
         let mut on_fail = None;
         let mut max_returns = None;
         let mut when = None;
+        let mut output = None;
+        let mut validate = None;
         for keyword in call.arguments.keywords {
             let Some(name) = keyword.arg else {
                 return Err(unsupported_message(
@@ -1545,11 +1706,13 @@ fn lower_function_stage_decorator(
                 "on_fail" => &mut on_fail,
                 "max_returns" => &mut max_returns,
                 "when" => &mut when,
+                "output" => &mut output,
+                "validate" => &mut validate,
                 other => {
                     return Err(unsupported_message(
                         "stage declaration",
                         format!(
-                            "unsupported @stage field `{other}`; expected evidence, name, goal, inputs, agent_loop, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, or when"
+                            "unsupported @stage field `{other}`; expected evidence, name, goal, inputs, agent_loop, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, when, output, or validate"
                         ),
                     ));
                 }
@@ -1562,12 +1725,24 @@ fn lower_function_stage_decorator(
             }
             *slot = Some(lower_expr(keyword.value)?);
         }
-        let evidence = evidence.ok_or_else(|| {
-            unsupported_message(
+        // A stage with output= is gated by the value it returns; evidence=
+        // is then optional (None: no further gate).
+        let evidence = match (evidence, &output) {
+            (Some(evidence), _) => evidence,
+            (None, Some(_)) => Expr::None,
+            (None, None) => {
+                return Err(unsupported_message(
+                    "stage declaration",
+                    "@stage(...) requires evidence= so advancement is explicitly gated, or output= naming the record type the stage returns",
+                ))
+            }
+        };
+        if validate.is_some() && output.is_none() {
+            return Err(unsupported_message(
                 "stage declaration",
-                "@stage(...) requires evidence= so advancement is explicitly gated",
-            )
-        })?;
+                "@stage validate= checks the value the stage returns, so it needs output= naming that value's record type",
+            ));
+        }
         return Ok(Some(StageDecorator {
             evidence,
             name: stage_name,
@@ -1581,6 +1756,8 @@ fn lower_function_stage_decorator(
             on_fail,
             max_returns,
             when,
+            output,
+            validate,
         }));
     };
     Ok(None)

@@ -136,7 +136,7 @@ fn validate_statement(statement: &Stmt, names: &AdmissionNames) -> Result<(), Sh
                 }
                 if let Some(stage) = &function.stage {
                     validate_expr(&stage.evidence, names)?;
-                    for handler in [&stage.repair, &stage.when].into_iter().flatten() {
+                    for handler in [&stage.repair, &stage.when, &stage.validate, &stage.output].into_iter().flatten() {
                         validate_expr(handler, names)?;
                     }
                     if let Some(max_attempts) = &stage.max_attempts {
@@ -656,7 +656,7 @@ fn collect_statement_bindings(statements: &[Stmt], names: &mut HashSet<String>) 
                 names.insert(function.name.clone());
                 if let Some(stage) = &function.stage {
                     collect_expr_bindings(&stage.evidence, names);
-                    for handler in [&stage.repair, &stage.when].into_iter().flatten() {
+                    for handler in [&stage.repair, &stage.when, &stage.validate, &stage.output].into_iter().flatten() {
                         collect_expr_bindings(handler, names);
                     }
                     if let Some(max_attempts) = &stage.max_attempts {

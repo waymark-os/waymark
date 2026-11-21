@@ -178,7 +178,8 @@ use stone_functions::{
     WorkflowFindingSpecValue as WorkflowFindingSpec, WorkflowHandlerValue as WorkflowHandler,
     WorkflowPatchValue as WorkflowPatch, WorkflowStageEdgesValue as WorkflowStageEdges,
     WorkflowStageInputFieldValue as WorkflowStageInputField,
-    WorkflowStageInputValue as WorkflowStageInput, WorkflowStageValue as WorkflowStage,
+    WorkflowStageInputValue as WorkflowStageInput, WorkflowStageOutputValue as WorkflowStageOutput,
+    WorkflowStageValue as WorkflowStage,
     WorkflowValue as Workflow,
 };
 use stone_json_view::{
@@ -207,6 +208,16 @@ pub struct EvalState {
     agent_time_anchor: Option<(Instant, u64)>,
     active_transition_hook: bool,
     active_workflow_run: bool,
+    /// While a workflow runs: the value each completed stage with
+    /// `output=` returned, read by `stage_output(name)`.
+    workflow_values: Vec<(String, RuntimeValue)>,
+    /// The values the running stage's context carries as they were returned
+    /// (not as host records): its own last value (`step.previous`) and the
+    /// failed stage's value after a go-back (`step.returned.outcome`).
+    workflow_previous: Option<RuntimeValue>,
+    workflow_returned_outcome: Option<RuntimeValue>,
+    /// After a run: each stage's last returned value, for `report.outputs`.
+    workflow_returned: Vec<(String, RuntimeValue)>,
     active_async_depth: usize,
     caught_errors: Vec<Value>,
     swallowed_tool_errors: u64,
@@ -1049,6 +1060,10 @@ fn eval_program_with_source_options(
             agent_time_anchor: None,
             active_transition_hook: false,
             active_workflow_run: false,
+            workflow_values: Vec::new(),
+            workflow_previous: None,
+            workflow_returned_outcome: None,
+            workflow_returned: Vec::new(),
             active_async_depth: 0,
             caught_errors: Vec::new(),
             swallowed_tool_errors: 0,
@@ -4031,6 +4046,7 @@ impl Evaluator<'_> {
             "workflow_patch" => self.eval_workflow_patch_call(call),
             "workflow_run" => self.eval_workflow_run_call(call),
             "workflow_main" => self.eval_workflow_main_call(call),
+            "stage_output" => self.eval_stage_output_call(call),
             "model_call" => self.eval_model_call_call(call),
             "model_infer" => self.eval_model_infer_call(call),
             "context_write" => self.eval_context_write_call(call),
@@ -7339,7 +7355,16 @@ impl Evaluator<'_> {
                 function.name
             )));
         }
-        let evidence = self.eval_workflow_evidence_source(&decorator.evidence)?;
+        let output = self.eval_workflow_stage_output(
+            decorator.output.as_ref(),
+            decorator.validate.as_ref(),
+            &format!("stage `{name}`"),
+        )?;
+        let evidence = match &decorator.evidence {
+            // Gated by its returned value alone.
+            Expr::None if output.ty.is_some() => WorkflowEvidenceSource::All(Vec::new()),
+            expression => self.eval_workflow_evidence_source(expression)?,
+        };
         let goal = decorator
             .goal
             .as_ref()
@@ -7383,6 +7408,12 @@ impl Evaluator<'_> {
         if agent_loop && evidence.accepts_any_command() {
             return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_IN_AGENT_LOOP));
         }
+        if agent_loop && output.ty.is_some() {
+            return Err(workflow_error(crate::stone_workflow_check::OUTPUT_IN_AGENT_LOOP));
+        }
+        if output.ty.is_some() && evidence.accepts_any_command() {
+            return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_WITH_OUTPUT));
+        }
         let max_attempts = if agent_loop {
             max_actions
         } else {
@@ -7402,7 +7433,7 @@ impl Evaluator<'_> {
         )?;
         Ok(WorkflowStage {
             name,
-            metadata: WorkflowStage::new_metadata(goal, inputs, edges),
+            metadata: WorkflowStage::new_metadata(goal, inputs, edges, output),
             agent_loop,
             evidence,
             action: WorkflowHandler::NamedFunction(function.name.clone()),
@@ -7438,6 +7469,8 @@ impl Evaluator<'_> {
         let mut on_fail = None;
         let mut max_returns = None;
         let mut when = None;
+        let mut output = None;
+        let mut validate = None;
         let mut seen = HashSet::new();
         for (field, expression) in &call.named {
             if !seen.insert(field.as_str()) {
@@ -7480,16 +7513,30 @@ impl Evaluator<'_> {
                 "on_fail" => on_fail = Some(expression),
                 "max_returns" => max_returns = Some(expression),
                 "when" => when = Some(expression),
+                "output" => output = Some(expression),
+                "validate" => validate = Some(expression),
                 other => {
                     return Err(workflow_error(format!(
-                        "unsupported workflow_stage() field `{other}`; expected evidence, goal, inputs, agent_loop, action, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, or when"
+                        "unsupported workflow_stage() field `{other}`; expected evidence, goal, inputs, agent_loop, action, repair, max_attempts, max_actions, checkpoint, on_fail, max_returns, when, output, or validate"
                     )));
                 }
             }
         }
-        let evidence =
-            evidence.ok_or_else(|| workflow_error("workflow_stage() requires evidence="))?;
+        let output =
+            self.eval_workflow_stage_output(output, validate, &format!("stage `{name}`"))?;
+        let evidence = match evidence {
+            Some(evidence) => evidence,
+            None if output.ty.is_some() => WorkflowEvidenceSource::All(Vec::new()),
+            None => {
+                return Err(workflow_error(
+                    "workflow_stage() requires evidence=, or output= naming the record type the action returns",
+                ))
+            }
+        };
         let action = action.ok_or_else(|| workflow_error("workflow_stage() requires action="))?;
+        if output.ty.is_some() && evidence.accepts_any_command() {
+            return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_WITH_OUTPUT));
+        }
         if agent_loop {
             if explicit_max_attempts {
                 return Err(workflow_error(
@@ -7499,13 +7546,16 @@ impl Evaluator<'_> {
             if evidence.accepts_any_command() {
                 return Err(workflow_error(crate::stone_workflow_check::ANY_COMMAND_GATE_IN_AGENT_LOOP));
             }
+            if output.ty.is_some() {
+                return Err(workflow_error(crate::stone_workflow_check::OUTPUT_IN_AGENT_LOOP));
+            }
             max_attempts = max_actions;
         }
         let edges =
             self.eval_workflow_stage_edges(on_fail, max_returns, when, &format!("stage `{name}`"))?;
         Ok(RuntimeValue::WorkflowStage(Box::new(WorkflowStage {
             name,
-            metadata: WorkflowStage::new_metadata(goal, inputs, edges),
+            metadata: WorkflowStage::new_metadata(goal, inputs, edges, output),
             agent_loop,
             evidence,
             action,
@@ -7606,6 +7656,31 @@ impl Evaluator<'_> {
             max_returns,
             when,
         })
+    }
+
+    /// `output=R` and `validate=f` of a stage.
+    fn eval_workflow_stage_output(
+        &mut self,
+        output: Option<&Expr>,
+        validate: Option<&Expr>,
+        context: &str,
+    ) -> Result<WorkflowStageOutput, ShellError> {
+        let ty = match output {
+            None | Some(Expr::None) => None,
+            Some(expression) => Some(Rc::new(
+                self.eval_type_argument(expression, &format!("{context} output="))?,
+            )),
+        };
+        let validate = match validate {
+            None | Some(Expr::None) => None,
+            Some(_) if ty.is_none() => {
+                return Err(workflow_error(format!(
+                    "{context} validate= checks the value the stage returns, so it needs output= naming that value's record type"
+                )));
+            }
+            Some(expression) => Some(self.eval_workflow_handler("validate", expression)?),
+        };
+        Ok(WorkflowStageOutput { ty, validate })
     }
 
     fn eval_workflow_max_attempts(
@@ -7976,7 +8051,25 @@ impl Evaluator<'_> {
         Ok(RuntimeValue::Workflow(workflow))
     }
 
+    /// `workflow_run(plan)`: the report as a typed record whose `outputs`
+    /// hold each stage's returned value as it was returned.
     fn eval_workflow_run_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let (report, returned) = self.run_workflow_call(call)?;
+        let report = host_record("WorkflowReport", report);
+        if !returned.is_empty() {
+            if let Some(outputs) = host_record_field(&report, "outputs") {
+                for (stage, value) in returned {
+                    put_host_record_field(&outputs, &stage, value);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn run_workflow_call(
+        &mut self,
+        call: &Call,
+    ) -> Result<(Value, Vec<(String, RuntimeValue)>), ShellError> {
         let [workflow] = call.positional.as_slice() else {
             return Err(workflow_error(
                 "workflow_run() requires exactly one workflow argument",
@@ -8001,16 +8094,19 @@ impl Evaluator<'_> {
         };
 
         self.state.active_workflow_run = true;
+        self.state.workflow_values.clear();
+        self.state.workflow_returned.clear();
         let result = self.run_workflow(&workflow);
         self.state.active_workflow_run = false;
-        result.map(RuntimeValue::Nu)
+        self.state.workflow_values.clear();
+        self.state.workflow_previous = None;
+        self.state.workflow_returned_outcome = None;
+        let returned = std::mem::take(&mut self.state.workflow_returned);
+        result.map(|report| (report, returned))
     }
 
     fn eval_workflow_main_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
-        let result = self.eval_workflow_run_call(call)?;
-        let RuntimeValue::Nu(report) = result else {
-            unreachable!("workflow_run returns a report value")
-        };
+        let (report, _) = self.run_workflow_call(call)?;
         if gateway_env::enabled() {
             let report_json = nu_to_json_value(&report);
             let complete = report
@@ -8081,11 +8177,22 @@ impl Evaluator<'_> {
         let mut started_at = vec![0_u64; stage_count];
         // What sent the workflow back, for the stage it went back to.
         let mut pending_return: Option<Value> = None;
+        // The value each stage with output= last returned, gate held or
+        // not: `step.previous` and `report.outputs`.
+        let mut last_returned: Vec<Option<RuntimeValue>> = vec![None; stage_count];
+        // The value a failed stage with output= returned, for the stage it
+        // sends the workflow back to.
+        let mut pending_return_value: Option<RuntimeValue> = None;
 
         let mut stage_index = 0;
         while stage_index < stage_count {
             let stage = &workflow.stages[stage_index];
             let returned = pending_return.take();
+            let has_output = stage.output().ty.is_some();
+            let mut previous = stage_output_nu(&last_returned[stage_index]);
+            let returned_value = pending_return_value.take();
+            self.state.workflow_previous = last_returned[stage_index].clone();
+            self.state.workflow_returned_outcome = returned_value;
             let input_changed = started_at[stage_index] != 0
                 && stage.inputs().iter().any(|input| {
                     workflow
@@ -8097,7 +8204,9 @@ impl Evaluator<'_> {
             // After a return, the stage gone back to and every stage whose
             // input ran again take at least one action even when their gate
             // already holds: the gate may hold from the round that failed.
-            let must_act = returned.is_some() || input_changed;
+            // A stage with output= is gated by the value it returns, so it
+            // always runs.
+            let must_act = returned.is_some() || input_changed || has_output;
             started_at[stage_index] = clock;
 
             if let Some(condition) = stage.edges().when.as_ref() {
@@ -8114,6 +8223,7 @@ impl Evaluator<'_> {
                     &Record::new(),
                     None,
                     returned.as_ref(),
+                    previous.as_ref(),
                 );
                 let applies = self
                     .invoke_workflow_handler(condition, context)
@@ -8129,6 +8239,7 @@ impl Evaluator<'_> {
                 };
                 if !applies {
                     stage_outputs.remove(&stage.name);
+                    self.state.workflow_values.retain(|(name, _)| name != &stage.name);
                     completed.retain(|name| name != &stage.name);
                     let evidence = WorkflowEvidence {
                         satisfied: false,
@@ -8174,23 +8285,37 @@ impl Evaluator<'_> {
                 .map(|spec| spec.name.clone())
                 .collect::<Vec<_>>();
 
-            let context = workflow_context_value(
-                workflow,
-                stage,
-                stage_index,
-                "evidence_pre",
-                0,
-                &completed,
-                &stage_outputs,
-                None,
-                &finding_state,
-                &probe_state,
-                None,
-                returned.as_ref(),
-            );
-            let mut evidence =
-                self.invoke_workflow_evidence_handler(workflow, stage, "evidence_pre", context)?;
-            checks += 1;
+            let mut evidence = if has_output {
+                WorkflowEvidence {
+                    satisfied: false,
+                    summary: "the stage body has not returned its value yet".to_string(),
+                    references: Vec::new(),
+                }
+            } else {
+                let context = workflow_context_value(
+                    workflow,
+                    stage,
+                    stage_index,
+                    "evidence_pre",
+                    0,
+                    &completed,
+                    &stage_outputs,
+                    None,
+                    &finding_state,
+                    &probe_state,
+                    None,
+                    returned.as_ref(),
+                    previous.as_ref(),
+                );
+                let evidence = self.invoke_workflow_evidence_handler(
+                    workflow,
+                    stage,
+                    "evidence_pre",
+                    context,
+                )?;
+                checks += 1;
+                evidence
+            };
             if evidence.satisfied && !must_act {
                 stage_outputs.insert(
                     stage.name.clone(),
@@ -8242,6 +8367,7 @@ impl Evaluator<'_> {
                     &probe_state,
                     latest_outcome.as_ref(),
                     returned.as_ref(),
+                    previous.as_ref(),
                 );
                 let value = match self.invoke_workflow_handler(&stage.action, context) {
                     Err(error)
@@ -8255,30 +8381,54 @@ impl Evaluator<'_> {
                     other => other
                         .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?,
                 };
-                // A bare `return` ends a stage body early, the same as
-                // reaching its end: the gate decides whether the stage is done.
-                let value = match value {
-                    RuntimeValue::Nu(Value::Nothing { .. }) => {
-                        let mut done = Record::new();
-                        done.push("ok", Value::bool(true, Span::unknown()));
-                        done.push("kind", Value::string("stage_action", Span::unknown()));
-                        RuntimeValue::Nu(Value::record(done, Span::unknown()))
+                let action = if let Some(ty) = stage.output().ty.clone() {
+                    // The value is the stage's output: it must have the
+                    // declared type. A wrong one is an error of the body.
+                    match self.check_stage_output(stage, &ty, value) {
+                        Ok((value, action)) => {
+                            last_returned[stage_index] = Some(value);
+                            previous = stage_output_nu(&last_returned[stage_index]);
+                            self.state.workflow_previous = last_returned[stage_index].clone();
+                            action
+                        }
+                        Err(error) if stage.edges().on_fail.is_some() => {
+                            clock += 1;
+                            acted_at[stage_index] = clock;
+                            raised = Some(shell_error_record(&error));
+                            break;
+                        }
+                        Err(error) => {
+                            return Err(workflow_callback_error(workflow, stage, "action", error))
+                        }
                     }
-                    other => other,
+                } else {
+                    // A bare `return` ends a stage body early, the same as
+                    // reaching its end: the gate decides whether the stage is done.
+                    let value = match value {
+                        RuntimeValue::Nu(Value::Nothing { .. }) => {
+                            let mut done = Record::new();
+                            done.push("ok", Value::bool(true, Span::unknown()));
+                            done.push("kind", Value::string("stage_action", Span::unknown()));
+                            RuntimeValue::Nu(Value::record(done, Span::unknown()))
+                        }
+                        other => other,
+                    };
+                    parse_workflow_action_result(value)
+                        .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?
                 };
-                let action = parse_workflow_action_result(value)
-                    .map_err(|error| workflow_callback_error(workflow, stage, "action", error))?;
                 clock += 1;
                 acted_at[stage_index] = clock;
-                merge_workflow_finding_updates(
-                    &mut finding_state,
-                    &mut probe_state,
-                    &action.full,
-                    &resolved_finding_names,
-                    &resolved_finding_specs,
-                    latest_outcome.as_ref(),
-                    attempt,
-                )?;
+                if !has_output {
+                    merge_workflow_finding_updates(
+                        &mut finding_state,
+                        &mut probe_state,
+                        &action.full,
+                        &resolved_finding_names,
+                        &resolved_finding_specs,
+                        latest_outcome.as_ref(),
+                        attempt,
+                    )?;
+                }
                 last_action = Some(action.compact.clone());
                 latest_outcome = Some(action.full);
 
@@ -8295,12 +8445,14 @@ impl Evaluator<'_> {
                     &probe_state,
                     latest_outcome.as_ref(),
                     returned.as_ref(),
+                    previous.as_ref(),
                 );
-                evidence = self.invoke_workflow_evidence_handler(
+                evidence = self.workflow_stage_evidence(
                     workflow,
                     stage,
                     "evidence_post_action",
                     context,
+                    last_returned[stage_index].as_ref(),
                 )?;
                 checks += 1;
                 if evidence.satisfied {
@@ -8323,6 +8475,7 @@ impl Evaluator<'_> {
                         &probe_state,
                         latest_outcome.as_ref(),
                         returned.as_ref(),
+                        previous.as_ref(),
                     );
                     let repair = self.invoke_workflow_action_handler(
                         workflow,
@@ -8356,12 +8509,14 @@ impl Evaluator<'_> {
                         &probe_state,
                         latest_outcome.as_ref(),
                         returned.as_ref(),
+                        previous.as_ref(),
                     );
-                    evidence = self.invoke_workflow_evidence_handler(
+                    evidence = self.workflow_stage_evidence(
                         workflow,
                         stage,
                         "evidence_post_repair",
                         context,
+                        last_returned[stage_index].as_ref(),
                     )?;
                     checks += 1;
                     if evidence.satisfied {
@@ -8396,6 +8551,7 @@ impl Evaluator<'_> {
                         &probe_state,
                         &checkpoint,
                     ));
+                    self.state.workflow_returned = returned_values(workflow, &last_returned);
                     return Ok(workflow_report_value(
                         workflow,
                         false,
@@ -8403,12 +8559,17 @@ impl Evaluator<'_> {
                         completed,
                         reports.into_iter().flatten().collect(),
                         reports_returns.then_some(returns),
+                        workflow_outputs_value(workflow, &last_returned),
                     ));
                 }
                 stage_outputs.insert(
                     stage.name.clone(),
                     workflow_stage_output(stage, &finding_state),
                 );
+                self.state.workflow_values.retain(|(name, _)| name != &stage.name);
+                if let Some(value) = last_returned[stage_index].clone().filter(|_| has_output) {
+                    self.state.workflow_values.push((stage.name.clone(), value));
+                }
                 if !completed.contains(&stage.name) {
                     completed.push(stage.name.clone());
                 }
@@ -8430,6 +8591,7 @@ impl Evaluator<'_> {
                 continue;
             }
 
+            let raised_error = raised.clone();
             let failed_outcome = match raised {
                 Some(error) => {
                     evidence = WorkflowEvidence {
@@ -8439,6 +8601,8 @@ impl Evaluator<'_> {
                     };
                     Some(error)
                 }
+                // A stage with output= hands back the value it returned.
+                None if has_output => previous.clone(),
                 None => last_repair.clone().or_else(|| last_action.clone()),
             };
             let checkpoint = WorkflowCheckpointResult::skipped(
@@ -8472,13 +8636,15 @@ impl Evaluator<'_> {
                         .position(|candidate| candidate.name == target)
                 });
             let Some(target_index) = target else {
-                return Ok(workflow_report_value(
+                    self.state.workflow_returned = returned_values(workflow, &last_returned);
+                    return Ok(workflow_report_value(
                     workflow,
                     false,
                     Some(&stage.name),
                     completed,
                     reports.into_iter().flatten().collect(),
                     reports_returns.then_some(returns),
+                    workflow_outputs_value(workflow, &last_returned),
                 ));
             };
             returns_used[stage_index] += 1;
@@ -8491,14 +8657,21 @@ impl Evaluator<'_> {
             );
             returns.push(record.clone());
             pending_return = Some(record);
+            pending_return_value = if has_output && raised_error.is_none() {
+                last_returned[stage_index].clone()
+            } else {
+                None
+            };
             // Everything from the target on is decided again in this round.
             for later in &workflow.stages[target_index..] {
                 stage_outputs.remove(&later.name);
+                self.state.workflow_values.retain(|(name, _)| name != &later.name);
                 completed.retain(|name| name != &later.name);
             }
             stage_index = target_index;
         }
 
+        self.state.workflow_returned = returned_values(workflow, &last_returned);
         Ok(workflow_report_value(
             workflow,
             true,
@@ -8506,6 +8679,7 @@ impl Evaluator<'_> {
             completed,
             reports.into_iter().flatten().collect(),
             reports_returns.then_some(returns),
+            workflow_outputs_value(workflow, &last_returned),
         ))
     }
 
@@ -8729,19 +8903,178 @@ impl Evaluator<'_> {
         handler: &WorkflowHandler,
         context: Value,
     ) -> Result<RuntimeValue, ShellError> {
+        let context = self.stage_context_record(context);
         match handler {
-            WorkflowHandler::Callable(callable) => {
-                self.invoke_callable(callable, vec![host_record("StageContext", context)])
-            }
+            WorkflowHandler::Callable(callable) => self.invoke_callable(callable, vec![context]),
             WorkflowHandler::NamedFunction(name) => {
                 let function = self.state.functions.get(name).cloned().ok_or_else(|| {
                     workflow_error(format!(
                         "workflow handler function `{name}` is no longer defined"
                     ))
                 })?;
-                self.invoke_user_function_values(&function, vec![host_record("StageContext", context)])
+                self.invoke_user_function_values(&function, vec![context])
             }
         }
+    }
+
+    /// The stage context as a typed record, with `step.previous` and
+    /// `step.returned.outcome` holding the values as they were returned.
+    fn stage_context_record(&self, context: Value) -> RuntimeValue {
+        let record = host_record("StageContext", context);
+        if let Some(previous) = &self.state.workflow_previous {
+            put_host_record_field(&record, "previous", previous.clone());
+        }
+        if let Some(outcome) = &self.state.workflow_returned_outcome {
+            if let Some(returned) = host_record_field(&record, "returned") {
+                put_host_record_field(&returned, "outcome", outcome.clone());
+            }
+        }
+        // `step.stage_outputs["locate"]` is the value an input stage with
+        // output= returned, as its name in the body is.
+        if let RuntimeValue::Record(object) = &record {
+            if let Some(index) = object.ty.fields.iter().position(|def| def.name == "stage_outputs") {
+                if let RuntimeValue::Dict(outputs) = object.get(index) {
+                    for (name, value) in &self.state.workflow_values {
+                        if outputs.contains_key(name) {
+                            outputs.insert(name.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        record
+    }
+
+    /// The value a stage with `output=` returned: it must have the declared
+    /// type. Gives the value and the action record the report keeps.
+    fn check_stage_output(
+        &self,
+        stage: &WorkflowStage,
+        ty: &TypeSpec,
+        value: RuntimeValue,
+    ) -> Result<(RuntimeValue, WorkflowActionResult), ShellError> {
+        let shown = ty.display();
+        if matches!(value, RuntimeValue::Nu(Value::Nothing { .. })) {
+            return Err(workflow_error(format!(
+                "stage `{}` declares output={shown}, and its body ended without returning one. End every path through the body with `return {shown}(...)`",
+                stage.name
+            )));
+        }
+        stone_records::check(&value, ty, &self.state.types).map_err(|issue| {
+            let detail = if issue.path.is_empty() {
+                issue.message.clone()
+            } else {
+                issue.describe("value")
+            };
+            workflow_error(format!(
+                "stage `{}` declares output={shown}, but the value its body returned does not match: {detail}",
+                stage.name
+            ))
+        })?;
+        let span = Span::unknown();
+        let mut compact = Record::new();
+        compact.push("ok", Value::bool(true, span));
+        compact.push("kind", Value::string("stage_output", span));
+        compact.push("output", Value::string(shown, span));
+        let full = Value::record(compact.clone(), span);
+        Ok((
+            value,
+            WorkflowActionResult {
+                full,
+                compact: Value::record(compact, span),
+            },
+        ))
+    }
+
+    /// The gate of a stage after it acted. A stage with `output=` holds when
+    /// its returned value passes `validate=` and any `ensure` lines.
+    fn workflow_stage_evidence(
+        &mut self,
+        workflow: &Workflow,
+        stage: &WorkflowStage,
+        phase: &str,
+        context: Value,
+        returned: Option<&RuntimeValue>,
+    ) -> Result<WorkflowEvidence, ShellError> {
+        let Some(ty) = stage.output().ty.clone() else {
+            return self.invoke_workflow_evidence_handler(workflow, stage, phase, context);
+        };
+        let shown = ty.display();
+        let Some(value) = returned else {
+            return Ok(WorkflowEvidence {
+                satisfied: false,
+                summary: format!("the stage body has not returned its {shown} yet"),
+                references: Vec::new(),
+            });
+        };
+        let validated = stage.output().validate.clone();
+        if let Some(validate) = &validated {
+            let problems = self
+                .run_validate_for(validate, value.clone(), &format!("stage `{}`", stage.name))
+                .map_err(|error| workflow_callback_error(workflow, stage, "validate", error))?;
+            if !problems.is_empty() {
+                let mut summary = format!(
+                    "validate= found problems with the returned {shown}: {}",
+                    problems.join("; ")
+                );
+                if summary.chars().count() > MAX_STAGE_SUMMARY_CHARS {
+                    summary = summary.chars().take(MAX_STAGE_SUMMARY_CHARS - 3).collect();
+                    summary.push_str("...");
+                }
+                return Ok(WorkflowEvidence {
+                    satisfied: false,
+                    summary,
+                    references: Vec::new(),
+                });
+            }
+        }
+        let reference = format!("stage-output:{}", stage.name);
+        if matches!(&stage.evidence, WorkflowEvidenceSource::All(sources) if sources.is_empty()) {
+            return Ok(WorkflowEvidence {
+                satisfied: true,
+                summary: if validated.is_some() {
+                    format!("the stage returned a {shown} that passed validate=")
+                } else {
+                    format!("the stage returned a {shown}")
+                },
+                references: vec![reference],
+            });
+        }
+        let mut evidence = self.invoke_workflow_evidence_handler(workflow, stage, phase, context)?;
+        if evidence.satisfied && evidence.references.len() < 16 {
+            evidence.references.push(reference);
+        }
+        Ok(evidence)
+    }
+
+    /// `stage_output(name)`: the value the named stage returned, while a
+    /// workflow runs; None when that stage has not completed (or was
+    /// skipped).
+    fn eval_stage_output_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let [name] = call.positional.as_slice() else {
+            return Err(workflow_error(
+                "stage_output() takes one stage name, such as stage_output(\"locate\")",
+            ));
+        };
+        if !call.named.is_empty() {
+            return Err(workflow_error("stage_output() takes no keyword arguments"));
+        }
+        let name = self
+            .eval_expr_value(name)?
+            .into_nu_value("stage_output")
+            .and_then(|value| value_to_string(&value, "stage_output name"))?;
+        if !self.state.active_workflow_run {
+            return Err(workflow_error(format!(
+                "stage_output(\"{name}\") reads a stage's value while its workflow runs, inside a later stage; after workflow_run, read report.outputs.{name}"
+            )));
+        }
+        Ok(self
+            .state
+            .workflow_values
+            .iter()
+            .find(|(stage, _)| stage == &name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| RuntimeValue::Nu(Value::nothing(Span::unknown()))))
     }
 
     fn eval_attempt_call_values(
@@ -10053,6 +10386,17 @@ impl Evaluator<'_> {
     /// Call a `validate=` function on a typed answer. It returns a list of
     /// problem strings, empty (or None) when the answer is acceptable.
     fn run_validate(&mut self, handler: &WorkflowHandler, answer: RuntimeValue) -> Result<Vec<String>, ShellError> {
+        self.run_validate_for(handler, answer, "model.ask()")
+    }
+
+    /// Call a `validate=` function; `who` names its owner in errors
+    /// (`model.ask()`, or `stage `fix``).
+    fn run_validate_for(
+        &mut self,
+        handler: &WorkflowHandler,
+        answer: RuntimeValue,
+        who: &str,
+    ) -> Result<Vec<String>, ShellError> {
         let result = match handler {
             WorkflowHandler::Callable(callable) => self.invoke_callable(callable, vec![answer])?,
             WorkflowHandler::NamedFunction(name) => {
@@ -10066,7 +10410,7 @@ impl Evaluator<'_> {
             stone_typed_error(
                 "TypeError",
                 "model.ask",
-                format!("model.ask() validate= must return a list of problem strings (empty when the answer is acceptable), got {got}"),
+                format!("{who} validate= must return a list of problem strings (empty when the value is acceptable), got {got}"),
             )
         };
         match result.into_nu_value("model.ask validate")? {
@@ -16097,6 +16441,7 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "workflow_patch",
     "workflow_run",
     "workflow_main",
+    "stage_output",
     "mkdir",
     "must_run",
     "open",
@@ -16975,6 +17320,7 @@ fn workflow_stage_views(stages: &[WorkflowStage]) -> Vec<crate::stone_workflow_c
                 ),
                 on_fail: stage.edges().on_fail.as_deref(),
                 has_when: stage.edges().when.is_some(),
+                has_output: stage.output().ty.is_some(),
             }
         })
         .collect()
@@ -18672,6 +19018,7 @@ fn workflow_context_value(
     probe_state: &Record,
     outcome: Option<&Value>,
     returned: Option<&Value>,
+    previous: Option<&Value>,
 ) -> Value {
     let span = Span::unknown();
     let mut record = Record::new();
@@ -18739,6 +19086,12 @@ fn workflow_context_value(
     record.push(
         "returned",
         returned.cloned().unwrap_or_else(|| Value::nothing(span)),
+    );
+    // What this stage's body returned when it last ran, for a stage with
+    // output=; None the first time.
+    record.push(
+        "previous",
+        previous.cloned().unwrap_or_else(|| Value::nothing(span)),
     );
     record.push(
         "evidence",
@@ -19141,6 +19494,7 @@ fn workflow_report_value(
     completed_stages: Vec<String>,
     stages: Vec<Value>,
     returns: Option<Vec<Value>>,
+    outputs: Option<Value>,
 ) -> Value {
     let span = Span::unknown();
     let mut record = Record::new();
@@ -19190,7 +19544,74 @@ fn workflow_report_value(
     if let Some(returns) = returns {
         record.push("returns", Value::list(returns, span));
     }
+    // Present only when some stage declares output=.
+    if let Some(outputs) = outputs {
+        record.push("outputs", outputs);
+    }
     Value::record(record, span)
+}
+
+/// `report.outputs`: the value each stage with `output=` last returned,
+/// None for one that never returned; None when no stage declares output=.
+fn workflow_outputs_value(
+    workflow: &Workflow,
+    last_returned: &[Option<RuntimeValue>],
+) -> Option<Value> {
+    let span = Span::unknown();
+    let mut outputs = Record::new();
+    for (stage, value) in workflow.stages.iter().zip(last_returned) {
+        if stage.output().ty.is_some() {
+            outputs.push(
+                stage.name.clone(),
+                stage_output_nu(value).unwrap_or_else(|| Value::nothing(span)),
+            );
+        }
+    }
+    (!outputs.is_empty()).then(|| Value::record(outputs, span))
+}
+
+/// The longest gate summary a stage's `validate=` problems make.
+const MAX_STAGE_SUMMARY_CHARS: usize = 1000;
+
+/// Each stage with output= that returned a value, with its last value.
+fn returned_values(
+    workflow: &Workflow,
+    last_returned: &[Option<RuntimeValue>],
+) -> Vec<(String, RuntimeValue)> {
+    workflow
+        .stages
+        .iter()
+        .zip(last_returned)
+        .filter(|(stage, _)| stage.output().ty.is_some())
+        .filter_map(|(stage, value)| value.clone().map(|value| (stage.name.clone(), value)))
+        .collect()
+}
+
+/// The field `field` of a typed record, when it is a record.
+fn host_record_field(record: &RuntimeValue, field: &str) -> Option<RuntimeValue> {
+    let RuntimeValue::Record(object) = record else {
+        return None;
+    };
+    let index = object.ty.fields.iter().position(|def| def.name == field)?;
+    let value = object.get(index);
+    matches!(value, RuntimeValue::Record(_)).then_some(value)
+}
+
+/// Replace the field `field` of a host record in place (host records are
+/// read-only to the program, not to the runtime that builds them).
+fn put_host_record_field(record: &RuntimeValue, field: &str, value: RuntimeValue) {
+    if let RuntimeValue::Record(object) = record {
+        if let Some(index) = object.ty.fields.iter().position(|def| def.name == field) {
+            object.set(index, value);
+        }
+    }
+}
+
+/// A stage's returned value as the stage context and report carry it.
+fn stage_output_nu(value: &Option<RuntimeValue>) -> Option<Value> {
+    value
+        .clone()
+        .and_then(|value| value.into_nu_value("stage output").ok())
 }
 
 /// One return: which stage failed, where the workflow went back to, and the
@@ -26942,6 +27363,193 @@ emit({
                 .is_some_and(|summary| summary.contains("did not return a command result")),
             "{value}"
         );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stage_hands_its_returned_value_to_later_stages() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-stage-output")?;
+        // `locate` hands a Located to `fix` and `verify`. `verify` fails its
+        // validate= twice: each time the workflow goes back to `fix`, which
+        // reads the failed Verdict, and `verify` counts its rounds through
+        // step.previous. Both, and report.outputs, are the records returned. `extra` is skipped, so its value is None.
+        let program = lower_source(
+            r#"class Located(Record):
+    files: list[str]
+
+class Verdict(Record):
+    problems: list[str]
+    round: int
+
+def check_verdict(verdict):
+    return verdict.problems
+
+def never(step):
+    return False
+
+seen = []
+
+workflow task:
+    stage locate(goal="files", output=Located):
+        return Located(files=["a.py", "b.py"])
+
+    stage extra(goal="more files", when=never, output=Located):
+        return Located(files=["c.py"])
+
+    stage fix(goal="edit", inputs=["locate", "extra"]):
+        if step.returned is not None:
+            seen.append([isinstance(step.returned.outcome, Verdict), step.returned.outcome.round, step.returned.summary])
+        write_text("fix.txt", str(len(locate.files)) + " " + str(extra is None) + " " + str(step.stage_outputs["locate"].files == locate.files))
+        ensure file_nonempty("fix.txt")
+
+    stage verify(goal="check", inputs=["locate", "fix"], output=Verdict, validate=check_verdict, on_fail="fix", max_returns=3):
+        r = 1 if step.previous is None else step.previous.round + 1
+        return Verdict(problems=[] if r >= 3 else ["round " + str(r)], round=r)
+
+report = workflow_run(task)
+emit({
+    "ok": report.ok,
+    "seen": seen,
+    "fix": read_text("fix.txt"),
+    "rounds": report.outputs.verify.round,
+    "typed": isinstance(report.outputs.verify, Verdict),
+    "files": report.outputs.locate.files,
+    "extra": report.outputs.extra,
+    "evidence": report.stages[3].evidence.summary,
+})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true), "{value}");
+        assert_eq!(
+            value["seen"],
+            json_value!([
+                [true, 1, "validate= found problems with the returned Verdict: round 1"],
+                [true, 2, "validate= found problems with the returned Verdict: round 2"]
+            ])
+        );
+        // `step.stage_outputs["locate"]` is the same value as `locate`.
+        assert_eq!(value["fix"], json_value!("2 True True"));
+        assert_eq!(value["rounds"], json_value!(3));
+        // The values are the records the stages returned.
+        assert_eq!(value["typed"], json_value!(true));
+        assert_eq!(value["files"], json_value!(["a.py", "b.py"]));
+        assert_eq!(value["extra"], json_value!(null));
+        assert_eq!(
+            value["evidence"],
+            json_value!("the stage returned a Verdict that passed validate=")
+        );
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn the_before_run_check_knows_every_stage_context_field() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-context-fields")?;
+        // The check rejects `step.<name>` for a name not in
+        // STAGE_CONTEXT_FIELDS; the run lists the fields the context has.
+        // A helper reads the field, so only the run sees it.
+        let program = lower_source(
+            r#"def probe(context):
+    return context.no_such_field
+
+workflow task:
+    stage only(goal="probe"):
+        probe(step)
+        ensure file_nonempty("never.txt")
+
+workflow_run(task)
+"#,
+        )?;
+        let error = eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+            .err()
+            .expect("the field does not exist");
+        let text = format!("{error:?}");
+        let listed = text
+            .split("its fields are: ")
+            .nth(1)
+            .expect("the error lists the fields")
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        let mut runtime: Vec<&str> = listed.split(", ").map(str::trim).collect();
+        runtime.sort_unstable();
+        let mut known = crate::stone_workflow_check::STAGE_CONTEXT_FIELDS.to_vec();
+        known.sort_unstable();
+        assert_eq!(runtime, known, "{text}");
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stage_that_returns_the_wrong_type_fails_with_what_it_returned() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-stage-output-type")?;
+        // The wrong value comes from a function, so only the run sees it.
+        // Under on_fail the stage goes back; without, the program stops.
+        let program = lower_source(
+            r#"class Located(Record):
+    files: list[str]
+
+def make(round):
+    if round < 2:
+        return {"files": ["a.py"]}
+    return Located(files=["a.py"])
+
+rounds = []
+
+workflow task:
+    stage start(goal="start"):
+        rounds.append(1)
+        write_text("start.txt", "x")
+        ensure file_nonempty("start.txt")
+
+    stage locate(goal="files", inputs=["start"], output=Located, on_fail="start"):
+        return make(len(rounds))
+
+report = workflow_run(task)
+emit({"ok": report.ok, "rounds": len(rounds), "first": report.returns[0].summary})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true), "{value}");
+        assert_eq!(value["rounds"], json_value!(2));
+        assert!(
+            value["first"].as_str().is_some_and(|summary| summary
+                .contains("stage `locate` declares output=Located, but the value its body returned does not match: expected Located, got dict")),
+            "{value}"
+        );
+        let program = lower_source(
+            r#"class Located(Record):
+    files: list[str]
+
+def make():
+    return None
+
+workflow task:
+    stage locate(goal="files", output=Located):
+        return make()
+
+report = workflow_run(task)
+"#,
+        )?;
+        let error = eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+            .err()
+            .expect("the program stops");
+        assert!(
+            format!("{error:?}").contains("its body ended without returning one"),
+            "{error:?}"
+        );
+        // stage_output() outside a running workflow says where to look.
+        let program = lower_source("stage_output(\"locate\")\n")?;
+        let error = eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+            .err()
+            .expect("outside a workflow");
+        assert!(format!("{error:?}").contains("read report.outputs.locate"), "{error:?}");
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

@@ -202,6 +202,17 @@ pub(super) struct WorkflowStageMetadataValue {
     goal: String,
     inputs: Vec<WorkflowStageInputValue>,
     edges: WorkflowStageEdgesValue,
+    output: WorkflowStageOutputValue,
+}
+
+/// What a stage written as code hands on: `output=R` and `validate=f`.
+#[derive(Clone, Default)]
+pub(super) struct WorkflowStageOutputValue {
+    /// The type the stage body must return; later stages read the value.
+    pub(super) ty: Option<Rc<super::stone_records::TypeSpec>>,
+    /// Called with the returned value; a non-empty list of problems means
+    /// the stage's gate does not hold.
+    pub(super) validate: Option<WorkflowHandlerValue>,
 }
 
 /// How a stage departs from running once, in order: where the workflow goes
@@ -235,8 +246,18 @@ impl WorkflowStageValue {
         goal: String,
         inputs: Vec<WorkflowStageInputValue>,
         edges: WorkflowStageEdgesValue,
+        output: WorkflowStageOutputValue,
     ) -> Box<WorkflowStageMetadataValue> {
-        Box::new(WorkflowStageMetadataValue { goal, inputs, edges })
+        Box::new(WorkflowStageMetadataValue {
+            goal,
+            inputs,
+            edges,
+            output,
+        })
+    }
+
+    pub(super) fn output(&self) -> &WorkflowStageOutputValue {
+        &self.metadata.output
     }
 
     pub(super) fn edges(&self) -> &WorkflowStageEdgesValue {
@@ -258,6 +279,7 @@ impl WorkflowStageValue {
                 .repair
                 .iter()
                 .chain(self.metadata.edges.when.iter())
+                .chain(self.metadata.output.validate.iter())
                 .all(WorkflowHandlerValue::is_session_persistable)
     }
 }

@@ -530,11 +530,7 @@ impl<'a> Checker<'a> {
                 if let Some(function) = self.facts.functions.get(call.name.as_str()) {
                     return match self.return_kind(function)? {
                         kind @ Kind::Record(_) => Some(Known {
-                            origin: format!(
-                                "`{}()` is annotated to return {}",
-                                call.name,
-                                return_text(function)
-                            ),
+                            origin: return_origin(&call.name, function),
                             kind,
                         }),
                         _ => None,
@@ -632,11 +628,7 @@ impl<'a> Checker<'a> {
                 let function = self.facts.functions.get(call.name.as_str())?;
                 Some(Known {
                     kind: self.return_kind(function)?,
-                    origin: format!(
-                        "`{}()` is annotated to return {}",
-                        call.name,
-                        return_text(function)
-                    ),
+                    origin: return_origin(&call.name, function),
                 })
             }),
             Expr::MethodCall { .. } => self.record_source(expr),
@@ -737,6 +729,8 @@ impl<'a> Checker<'a> {
                 stage.on_fail.as_ref(),
                 stage.max_returns.as_ref(),
                 stage.when.as_ref(),
+                // `output=` names a type, read as one; not a value.
+                stage.validate.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -953,11 +947,22 @@ impl<'a> Checker<'a> {
         {
             return Ok(());
         }
+        // A stage of a `workflow` block with output=: its value is bound,
+        // under the stage's name, only in stages that list it in inputs=.
+        let stage_value = self.facts.functions.keys().any(|function| {
+            function
+                .strip_prefix("__stone_workflow_")
+                .and_then(|rest| rest.split_once("_output_"))
+                .is_some_and(|(_, stage)| stage == name)
+        });
         let hint = match self.facts.locals_of.get(name) {
+            _ if stage_value => format!(
+                "`{name}` is the value of stage `{name}`, which declares output=. A stage reads it under that name only when it lists the stage in inputs=: add \"{name}\" to this stage's inputs=. An `ensure` line or a stage header cannot use it: a gate is fixed when the stage is declared, before any body runs"
+            ),
             // The generated function of a `stage` block: the writer never
             // saw its name, and the usual place this goes wrong is a gate.
             Some(function) if function.starts_with("__stone_workflow_") => format!(
-                "`{name}` is a variable of a stage's body. A stage body's variables are not visible outside it, and the stage's own `ensure` line and header cannot use them either: a gate is fixed when the stage is declared, before its body runs, so it can only name values that exist by then. To share a value between stages keep it in a top-level dict"
+                "`{name}` is a variable of a stage's body. A stage body's variables are not visible outside it, and the stage's own `ensure` line and header cannot use them either: a gate is fixed when the stage is declared, before its body runs, so it can only name values that exist by then. To hand a value to a later stage, declare output=R on this stage and return an R; a later stage that lists this one in inputs= reads it under this stage's name"
             ),
             Some(function) => format!(
                 "`{name}` is a variable of `{function}()`, and a function's variables are not visible outside it: return it from `{function}()` and pass it to the code that needs it"
@@ -1342,6 +1347,26 @@ fn takes_a_type(parent: &Expr, child: &Expr) -> bool {
             .find(|(keyword, _)| keyword == "output")
             .map(|(_, value)| value)),
         _ => false,
+    }
+}
+
+/// Where a value returned by one of the program's functions got its type.
+/// A `workflow` block binds each stage input through a generated function
+/// (`__stone_workflow_0_output_locate`); name the stage instead.
+fn return_origin(name: &str, function: &FunctionDef) -> String {
+    let stage = name
+        .strip_prefix("__stone_workflow_")
+        .and_then(|rest| rest.split_once("_output_"))
+        .map(|(_, stage)| stage);
+    match stage {
+        Some(stage) => format!(
+            "it is the output of stage `{stage}`, declared `output={}`",
+            return_text(function)
+        ),
+        None => format!(
+            "`{name}()` is annotated to return {}",
+            return_text(function)
+        ),
     }
 }
 

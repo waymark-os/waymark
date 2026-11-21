@@ -804,6 +804,17 @@ running each stage once, in order:
   return `True` or `False`; `False` skips the stage, which is then reported
   as `skipped` and exports no findings.
 
+A stage written as code hands a value to later stages with `output=R`: its
+body returns an `R`, the returned value is its gate (`validate=f` returns a
+list of problems, empty when acceptable; `ensure` lines are then optional),
+and in a `workflow` block a later stage that lists it in `inputs=` reads
+the value under the stage's name, typed `R`, so `locate.filez` is rejected
+before the run. `step.previous` is the stage's own last value,
+`step.returned.outcome` after a go-back is the failed stage's value, and
+`report.outputs.<stage>` holds each stage's last value after the run;
+`stage_output(name)` reads it while the workflow runs. See "Handing Values
+Between Stages" in [Stone Typed Workflows](STONE_TYPED_WORKFLOWS.md).
+
 Wiring mistakes that the source states are rejected before the program
 runs: an input or `on_fail` that names no earlier stage, an input field
 the producing stage does not declare or declares with another kind,
@@ -1183,11 +1194,15 @@ says so with `result.effects.enforced == False`.
   diagnostic, and clears success references on failure. Satisfied evidence
   requires at least one reference.
 - `@stage(evidence=..., repair=None, max_attempts=1, checkpoint="none",
-  on_fail=None, max_returns=1, when=None)`:
+  on_fail=None, max_returns=1, when=None, output=None, validate=None)`:
   declare the following one-argument action function as a named typed stage.
   `on_fail` names the earlier stage to go back to when this stage's evidence
   stays unsatisfied, `max_returns` bounds how often, and `when` is a
-  one-argument function whose `False` skips the stage.
+  one-argument function whose `False` skips the stage. `output=R` makes the
+  action return an `R` that later stages read (`evidence=` is then
+  optional), and `validate=f` checks it.
+- `stage_output(name)`: while a workflow runs, the value the named stage
+  with `output=` returned, or None.
   `checkpoint="workspace"` preserves a freshly proved workspace and bounded
   attempt-memory frontier in Gateway mode and reports an opaque checkpoint
   reference. `checkpoint="forkable"` also requires the active provider to
@@ -1207,7 +1222,8 @@ says so with `result.effects.enforced == False`.
   evidence reference is generated from the authoritative workspace probe.
 - `workflow_stage(name, evidence=..., action=..., repair=None,
   max_attempts=1, checkpoint="none", on_fail=None, max_returns=1,
-  when=None)`: define one bounded evidence/action/repair stage.
+  when=None, output=None, validate=None)`: define one bounded
+  evidence/action/repair stage.
 - `workflow(name, stage, ...)`, `workflow_run(plan)`: compose and execute
   evidence-gated stages in order, going back or skipping where a stage
   declares `on_fail` or `when`, and return a compact structured report.

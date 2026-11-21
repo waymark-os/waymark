@@ -300,6 +300,100 @@ Two things are reported as warnings; the program still runs:
 - a workflow the program declares but never runs (no `workflow_run(...)`
   or `run name` anywhere). It is not an error, because a later call in the
   same session may run it.
+- stages of one workflow that share a top-level dict or list that one of
+  them changes (`state["files"] = ...`, `state["notes"].append(...)`): what
+  one stage hands the next is then invisible to the before-run check. Use
+  `output=` and `inputs=` instead (next section).
+
+## Handing Values Between Stages
+
+A stage written as code hands a value to later stages by declaring its type
+with `output=` and returning it:
+
+```stone
+class Located(Record):
+    files: list[str]
+    terms: list[str]
+
+class Verdict(Record):
+    problems: list[str]
+    note: str
+
+def no_problems(verdict):
+    return verdict.problems
+
+workflow solve:
+    stage locate(goal="the files the issue is about", output=Located):
+        ...
+        return Located(files=files, terms=terms)
+
+    stage fix(goal="edits that apply", inputs=["locate"]):
+        notes = [] if step.returned is None else [step.returned.outcome.note]
+        ... locate.files ...
+        ensure file_nonempty("/testbed/.scratch/fix.diff")
+
+    stage verify(goal="the bug is gone", inputs=["locate", "fix"],
+                 output=Verdict, validate=no_problems, on_fail="fix", max_returns=3):
+        ...
+        return Verdict(problems=problems, note=note)
+
+report = workflow_run(solve)
+```
+
+- **The value is the gate.** The body must return a value of the `output=`
+  type on every path. `validate=f` is called with it and returns a list of
+  problems, empty when the value is acceptable, as `model.ask(...,
+  validate=f)` does. The stage is done when the value passes; further
+  `ensure` lines are allowed and must hold too, but none is needed. Problems
+  from `validate=` are the gate's summary, so with `on_fail=` the stage
+  gone back to reads them in `step.returned.summary`.
+- **A stage with `output=` always runs** when it is reached: its gate is
+  the value it returns, and there is none before it runs.
+- **Reading it.** Inside a stage that lists `locate` in `inputs=`, the name
+  `locate` holds the value `locate` last returned. The block binds it
+  through a function annotated with `Located`, so the before-run check
+  knows its fields: `locate.filez` is rejected before the run, naming the
+  record's real fields. A stage that is not listed in `inputs=` cannot read
+  it, and the error says to add it. When `when=` may skip the producer, the
+  name is `None` in that case.
+- **Wrong type.** A body that ends without returning a value, or returns
+  another type, is an error of the stage's body: with `on_fail=` the
+  workflow goes back with the error in `step.returned.summary`; without, the
+  program stops, naming the stage, the declared type, and what came back.
+- **Its own last value** is `step.previous` (None the first time): the
+  value the stage's body returned when it last ran, whether or not its gate
+  held. Use it for what a stage keeps across its own rounds.
+- **After a go-back**, `step.returned.outcome` in the stage gone back to is
+  the value the failed stage returned.
+- **After the run**, `report.outputs.<stage>` is each such stage's last
+  returned value (None for one that never returned). `report.outputs` is
+  present only when some stage declares `output=`.
+- `stage_output(name)` reads the same values while the workflow runs; it is
+  what the `@stage` and `workflow_stage(...)` forms use, since only a
+  `workflow` block binds input names. `step.stage_outputs["locate"]` is
+  the same value too, for a listed input, so a helper function that is
+  passed `step` can read the stage's inputs.
+- `step.locate` is not the value: the stage context's fields are fixed, and
+  reading one it does not have is rejected before the run.
+- The value is the stage's own record, not a copy: return a new record from
+  a later stage rather than changing it in place.
+- `step.previous`, `step.returned.outcome`, and `report.outputs.<stage>`
+  are the records as the stages returned them (`isinstance(v, Verdict)` is
+  true, and they can be passed where a `Verdict` is expected), but the
+  before-run check does not know their types; only input names are typed
+  before the run.
+- `output=` is for stages written as code. An `agent_loop()` stage hands on
+  its recorded findings instead (see "Explicit typed stage inputs").
+
+**Checked before the run.** A stage with `output=` whose body never
+returns a value; one that returns a record of another declared class
+(`return Verdict(...)` under `output=Located`); one that is an
+`agent_loop()` stage; one gated by `command_succeeded()` with no command
+(its body returns the record, not a command result); a stage that reads an
+earlier stage's value without listing it in `inputs=`; a field the record
+does not have; a stage name that is also a top-level name, which the
+stage reading it would lose; and `step.<name>` for a name the stage context
+does not have (`step.locate`, `step.atempt`).
 
 ## Stage-Scoped Repair
 

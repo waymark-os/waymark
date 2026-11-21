@@ -151,7 +151,10 @@ pub(super) fn host_record(name: &str, value: Value) -> RuntimeValue {
                         if !(holds_program_data(&field) || reported_by_child(name, &field))
                             // A transition's outcome value is the effect's
                             // own result (a RunResult).
-                            || (name.starts_with("TransitionEvent") && field == "value") =>
+                            || (name.starts_with("TransitionEvent") && field == "value")
+                            // `report.outputs`: one field per stage with
+                            // output=, read as `report.outputs.verify.patch`.
+                            || (name == "WorkflowReport" && field == "outputs") =>
                     {
                         host_record(&nested_name(name, &field), value)
                     }

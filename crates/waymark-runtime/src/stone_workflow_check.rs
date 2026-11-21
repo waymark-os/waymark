@@ -41,6 +41,14 @@ pub(crate) const MAX_WORKFLOW_RETURNS: u32 = 8;
 /// model ran (an `ls`, say) would open it.
 pub(crate) const ANY_COMMAND_GATE_IN_AGENT_LOOP: &str = "command_succeeded() with no command accepts whichever command the stage body returns, so it only fits a stage whose body is plain code ending in `return run([...])`. In an agent_loop() stage the gate is checked after every step and any successful command would satisfy it; name the command there: command_succeeded([\"python\", \"-m\", \"pytest\", \"-q\"])";
 
+/// `output=` is the value a stage body written as code returns; an
+/// `agent_loop()` stage hands on its recorded findings instead.
+pub(crate) const OUTPUT_IN_AGENT_LOOP: &str = "output= is the record a stage body written as code returns; an agent_loop() stage returns no value, and hands on the findings it records under decision_recorded(resolved={...}) instead. Remove output=, or write the stage as code that ends with `return R(...)`";
+
+/// `command_succeeded()` with no command judges the command the stage
+/// body returned; a stage with `output=` returns its record instead.
+pub(crate) const ANY_COMMAND_GATE_WITH_OUTPUT: &str = "command_succeeded() with no command judges the command the stage body returns, but a stage with output= returns its record. Name the command (command_succeeded([\"python\", \"-m\", \"pytest\", \"-q\"])), or check the result inside the body and put it in the record";
+
 /// One input of a stage: the producing stage and, when the consumer selects
 /// fields, each field with the kind it expects.
 pub(crate) struct InputView<'a> {
@@ -57,6 +65,8 @@ pub(crate) struct StageView<'a> {
     pub(crate) findings: Option<Vec<(&'a str, &'a str)>>,
     pub(crate) on_fail: Option<&'a str>,
     pub(crate) has_when: bool,
+    /// The stage declares `output=`: it hands on the value it returns.
+    pub(crate) has_output: bool,
 }
 
 /// The first wiring mistake in `stages`: the index of the stage that states
@@ -149,12 +159,21 @@ pub(crate) fn edge_problem(workflow: &str, stages: &[StageView]) -> Option<(usiz
 /// wiring mistake.
 pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     let stages = declared_stages(&program.statements);
+    let records: HashSet<&str> = program
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Stmt::RecordDef(record) => Some(record.name.as_str()),
+            _ => None,
+        })
+        .collect();
     let located = |message: String, offset: Option<u32>| {
         locate_in(at_statement(wiring_error(message), offset), &program.origin)
     };
     for (offset, statement) in program.statements.located() {
         if let Stmt::FunctionDef(function) = statement {
             if let Some(problem) = bound_problem(function)
+                .or_else(|| output_problem(function, &records))
                 .or_else(|| gate_problem(function))
                 .or_else(|| stage_body_problem(function))
             {
@@ -170,11 +189,27 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
             _ => None,
         })
         .collect();
+    // Names the program binds at the top level, other than generated ones.
+    let mut top_level: HashSet<&str> = HashSet::new();
+    assigned_names(&program.statements, &mut top_level);
+    for statement in program.statements.iter() {
+        match statement {
+            Stmt::FunctionDef(function) if !function.name.starts_with("__stone_workflow_") => {
+                top_level.insert(function.name.as_str());
+            }
+            Stmt::RecordDef(record) => {
+                top_level.insert(record.name.as_str());
+            }
+            _ => {}
+        }
+    }
     let mut problem = None;
     for_each_workflow(&program.statements, &stages, &mut |name, views, functions| {
         if problem.is_none() {
             problem = wiring_problem(name, views)
                 .or_else(|| reused_gate_problem(name, views, functions, &definitions))
+                .or_else(|| input_name_problem(name, views, functions, &definitions, &top_level))
+                .or_else(|| step_field_problem(name, views, functions, &definitions))
                 .map(|(stage, message)| (message, functions[stage].to_string()));
         }
     });
@@ -214,13 +249,41 @@ pub(crate) fn warnings(statements: &Block) -> Vec<String> {
             ));
         }
     }
-    for_each_workflow(statements, &stages, &mut |name, views, _| {
+    let definitions: HashMap<&str, &FunctionDef> = statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Stmt::FunctionDef(function) => Some((function.name.as_str(), function)),
+            _ => None,
+        })
+        .collect();
+    let mut containers: HashSet<&str> = HashSet::new();
+    for statement in statements.iter() {
+        if let Stmt::Assign {
+            target: AssignTarget::Name(name),
+            value: Expr::Record(_) | Expr::List(_),
+        } = statement
+        {
+            containers.insert(name.as_str());
+        }
+    }
+    for_each_workflow(statements, &stages, &mut |name, views, functions| {
+        if let Some(warning) = shared_state_warning(name, views, functions, &definitions, &containers) {
+            found.push(warning);
+        }
         for stage in views {
             for input in stage.inputs.iter().flatten() {
                 let conditional = views
                     .iter()
                     .any(|candidate| candidate.name == input.stage && candidate.has_when);
-                if conditional {
+                let typed = views
+                    .iter()
+                    .any(|candidate| candidate.name == input.stage && candidate.has_output);
+                if conditional && typed {
+                    found.push(format!(
+                        "workflow `{name}`: stage `{}` takes input from `{}`, which has when= and may be skipped; `{}` is then None in `{}`. Check `if {} is None:` before reading its fields, or remove the condition",
+                        stage.name, input.stage, input.stage, stage.name, input.stage
+                    ));
+                } else if conditional {
                     found.push(format!(
                         "workflow `{name}`: stage `{}` takes input from `{}`, which has when= and may be skipped; `step.stage_outputs` then has no `{}` entry. Handle the missing entry in the stage, or remove the condition",
                         stage.name, input.stage, input.stage
@@ -284,12 +347,7 @@ fn gate_problem(function: &FunctionDef) -> Option<String> {
     // A `stage` block's body is followed by a generated `return` of a plain
     // successful action, for a body that falls off the end. It is not a
     // command result, so it does not count.
-    let body: &[Stmt] = &function.body;
-    let written = if function.name.starts_with("__stone_workflow_") {
-        &body[..body.len().saturating_sub(1)]
-    } else {
-        body
-    };
+    let written = written_body(function);
     match stage.agent_loop {
         Some(Expr::Bool(true)) => Some(format!("stage `{name}`: {ANY_COMMAND_GATE_IN_AGENT_LOOP}")),
         None | Some(Expr::Bool(false)) if !returns_a_value(written) => Some(format!(
@@ -323,12 +381,7 @@ fn stage_body_problem(function: &FunctionDef) -> Option<String> {
         _ => &function.name,
     };
     let block = function.name.starts_with("__stone_workflow_");
-    let body: &[Stmt] = &function.body;
-    let written = if block {
-        &body[..body.len().saturating_sub(1)]
-    } else {
-        body
-    };
+    let written = written_body(function);
     // A body that calls agent_loop() lets the model act and record; what it
     // records is not visible in the source.
     if returns_a_value(written) || calls_any(written, &["agent_loop"]) {
@@ -345,6 +398,385 @@ fn stage_body_problem(function: &FunctionDef) -> Option<String> {
         ));
     }
     None
+}
+
+/// The statements the author wrote in a stage body. A `stage` block without
+/// `output=` ends with a generated `return` of a plain successful action,
+/// for a body that falls off the end; it is left out.
+fn written_body(function: &FunctionDef) -> &[Stmt] {
+    let body: &[Stmt] = &function.body;
+    let generated_return = function.name.starts_with("__stone_workflow_")
+        && function
+            .stage
+            .as_ref()
+            .is_some_and(|stage| matches!(stage.output, None | Some(Expr::None)));
+    if generated_return {
+        &body[..body.len().saturating_sub(1)]
+    } else {
+        body
+    }
+}
+
+/// Mistakes in a stage with `output=` that the source states: it is an
+/// agent loop, its gate judges a returned command, its body never returns a
+/// value, or it returns a record of another declared class.
+fn output_problem(function: &FunctionDef, records: &HashSet<&str>) -> Option<String> {
+    let stage = function.stage.as_ref()?;
+    let output = stage.output.as_ref().filter(|output| !matches!(output, Expr::None))?;
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name,
+        _ => &function.name,
+    };
+    if matches!(stage.agent_loop, Some(Expr::Bool(true))) {
+        return Some(format!("stage `{name}`: {OUTPUT_IN_AGENT_LOOP}"));
+    }
+    if accepts_any_command(&stage.evidence) {
+        return Some(format!("stage `{name}`: {ANY_COMMAND_GATE_WITH_OUTPUT}"));
+    }
+    let declared = match output {
+        Expr::Name(declared) => Some(declared.as_str()),
+        _ => None,
+    };
+    let shown = declared.unwrap_or("the declared type");
+    if !returns_a_value(&function.body) {
+        return Some(format!(
+            "stage `{name}` declares output={shown}, but its body never returns a value, so the stage would stop with an error when it runs. Later stages read what it returns: end the body with `return {shown}(...)`"
+        ));
+    }
+    // A union or a computed type: which classes it allows is not stated.
+    let declared = declared.filter(|declared| records.contains(declared))?;
+    let mut returned = Vec::new();
+    returned_constructors(&function.body, records, &mut returned);
+    let other = returned.into_iter().find(|class| *class != declared)?;
+    Some(format!(
+        "stage `{name}` declares output={declared}, but its body returns `{other}(...)`. Later stages read the value as a {declared}: return `{declared}(...)`, or declare output={other}"
+    ))
+}
+
+fn accepts_any_command(evidence: &Expr) -> bool {
+    let Expr::Call(call) = evidence else {
+        return false;
+    };
+    match call.name.as_str() {
+        "command_succeeded" => call.positional.is_empty() && call.named.is_empty(),
+        "all_evidence" => call.positional.iter().any(accepts_any_command),
+        _ => false,
+    }
+}
+
+/// The record classes of `return R(...)` statements, at any depth outside
+/// nested functions.
+fn returned_constructors<'a>(statements: &'a [Stmt], records: &HashSet<&str>, found: &mut Vec<&'a str>) {
+    for statement in statements {
+        match statement {
+            Stmt::Return(Some(Expr::Call(call))) if records.contains(call.name.as_str()) => {
+                found.push(call.name.as_str());
+            }
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                returned_constructors(body, records, found)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                returned_constructors(then_branch, records, found);
+                returned_constructors(else_branch, records, found);
+            }
+            Stmt::Try { body, handlers } => {
+                returned_constructors(body, records, found);
+                for handler in handlers {
+                    returned_constructors(&handler.body, records, found);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// In a `workflow` block, a stage reads an earlier stage's value under the
+/// stage's name, and only when it lists the stage in `inputs=`. Two
+/// mistakes the source states: reading that name without listing the stage
+/// (the name is then not bound), and a stage name that is also a top-level
+/// name the consuming stage would lose.
+fn input_name_problem(
+    workflow: &str,
+    views: &[StageView],
+    functions: &[&str],
+    definitions: &HashMap<&str, &FunctionDef>,
+    top_level: &HashSet<&str>,
+) -> Option<(usize, String)> {
+    for (index, stage) in views.iter().enumerate() {
+        let function = definitions.get(functions[index])?;
+        if !function.name.starts_with("__stone_workflow_") {
+            continue;
+        }
+        let listed: Vec<&str> = stage
+            .inputs
+            .iter()
+            .flatten()
+            .map(|input| input.stage)
+            .collect();
+        for input in &listed {
+            let typed = views[..index]
+                .iter()
+                .any(|producer| producer.name == *input && producer.has_output);
+            if typed && top_level.contains(input) {
+                return Some((index, format!(
+                    "workflow `{workflow}` stage `{}` lists `{input}` in inputs=, so inside `{}` the name `{input}` holds the value stage `{input}` returned. The program also defines `{input}` at the top level, which `{}` could then not use. Rename the stage or the top-level `{input}`",
+                    stage.name, stage.name, stage.name
+                )));
+            }
+        }
+        let mut bound = HashSet::new();
+        assigned_names(&function.body, &mut bound);
+        let mut read = Vec::new();
+        names_read(&function.body, &mut read);
+        for name in read {
+            if listed.contains(&name) || bound.contains(name) || top_level.contains(name) {
+                continue;
+            }
+            let Some(position) = views.iter().position(|other| other.name == name && other.has_output)
+            else {
+                continue;
+            };
+            let why = if position < index {
+                format!("add \"{name}\" to its inputs=: a stage reads an earlier stage's value only when it lists that stage")
+            } else if position == index {
+                "a stage's own last value is `step.previous`".to_string()
+            } else {
+                format!("stage `{name}` comes later, so its value is not there yet")
+            };
+            return Some((index, format!(
+                "workflow `{workflow}` stage `{}` reads `{name}`, the value of stage `{name}`, but `{name}` is not bound in this stage: {why}",
+                stage.name
+            )));
+        }
+    }
+    None
+}
+
+/// The fields of the stage context (`step`) a stage body can read. Kept in
+/// step with `workflow_context_value` by a test in `stone_eval.rs`.
+pub(crate) const STAGE_CONTEXT_FIELDS: &[&str] = &[
+    "schema", "workflow", "stage", "goal", "control", "stage_index", "stage_count", "phase",
+    "attempt", "max_attempts", "max_actions", "checkpoint_policy", "completed_stages",
+    "stage_inputs", "stage_input_specs", "stage_outputs", "returned", "previous", "evidence",
+    "findings", "probes", "contracts", "decision_fields", "resolved_decision_fields",
+    "finding_specs", "outcome",
+];
+
+/// In a `workflow` block, `step` is the stage context, whose fields are
+/// fixed: `step.locate` is a mistake the source states (the value of stage
+/// `locate` is read as `locate`).
+fn step_field_problem(
+    workflow: &str,
+    views: &[StageView],
+    functions: &[&str],
+    definitions: &HashMap<&str, &FunctionDef>,
+) -> Option<(usize, String)> {
+    fn in_expr<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
+        if let Expr::Attribute { value, attr } = expr {
+            if matches!(value.as_ref(), Expr::Name(name) if name == "step") {
+                found.push(attr.as_str());
+            }
+        }
+        for_each_child(expr, &mut |child, _| in_expr(child, found));
+    }
+    fn in_statements<'a>(statements: &'a [Stmt], found: &mut Vec<&'a str>) {
+        for statement in statements {
+            statement_exprs(statement, &mut |expr| in_expr(expr, found));
+            match statement {
+                Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                    in_statements(body, found)
+                }
+                Stmt::If { then_branch, else_branch, .. } => {
+                    in_statements(then_branch, found);
+                    in_statements(else_branch, found);
+                }
+                Stmt::Try { body, handlers } => {
+                    in_statements(body, found);
+                    for handler in handlers {
+                        in_statements(&handler.body, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (index, stage) in views.iter().enumerate() {
+        let function = definitions.get(functions[index])?;
+        if !function.name.starts_with("__stone_workflow_") {
+            continue;
+        }
+        let mut bound = HashSet::new();
+        assigned_names(&function.body, &mut bound);
+        if bound.contains("step") {
+            continue;
+        }
+        let mut found = Vec::new();
+        in_statements(&function.body, &mut found);
+        let Some(field) = found.into_iter().find(|field| !STAGE_CONTEXT_FIELDS.contains(field)) else {
+            continue;
+        };
+        let hint = match views.iter().position(|other| other.name == field) {
+            Some(position) if views[position].has_output && position < index => format!(
+                " The value stage `{field}` returned is read under the stage's name: list \"{field}\" in this stage's inputs= and write `{field}.<field>`, not `step.{field}`."
+            ),
+            Some(position) if position < index => format!(
+                " Stage `{field}` declares no output=; its recorded findings are `step.stage_outputs[\"{field}\"]` when this stage lists it in inputs=."
+            ),
+            _ => String::new(),
+        };
+        return Some((index, format!(
+            "workflow `{workflow}` stage `{}` reads `step.{field}`, but the stage context has no field `{field}`.{hint} Its fields are: {}",
+            stage.name,
+            STAGE_CONTEXT_FIELDS.join(", ")
+        )));
+    }
+    None
+}
+
+/// Names read anywhere in `statements`, nested functions included.
+fn names_read<'a>(statements: &'a [Stmt], found: &mut Vec<&'a str>) {
+    fn in_expr<'a>(expr: &'a Expr, found: &mut Vec<&'a str>) {
+        if let Expr::Name(name) = expr {
+            if !found.contains(&name.as_str()) {
+                found.push(name.as_str());
+            }
+        }
+        for_each_child(expr, &mut |child, _| in_expr(child, found));
+    }
+    for statement in statements {
+        statement_exprs(statement, &mut |expr| in_expr(expr, found));
+        match statement {
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                names_read(body, found)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                names_read(then_branch, found);
+                names_read(else_branch, found);
+            }
+            Stmt::Try { body, handlers } => {
+                names_read(body, found);
+                for handler in handlers {
+                    names_read(&handler.body, found);
+                }
+            }
+            Stmt::FunctionDef(function) => names_read(&function.body, found),
+            _ => {}
+        }
+    }
+}
+
+/// Stages of one workflow that share a top-level dict or list, changed in
+/// one stage body and read in another: what flows between them is then
+/// invisible to the before-run check. A warning, since a run log kept that
+/// way is legitimate.
+fn shared_state_warning(
+    workflow: &str,
+    views: &[StageView],
+    functions: &[&str],
+    definitions: &HashMap<&str, &FunctionDef>,
+    containers: &HashSet<&str>,
+) -> Option<String> {
+    if containers.is_empty() {
+        return None;
+    }
+    for container in containers {
+        let mut readers = Vec::new();
+        let mut writers = Vec::new();
+        for (index, stage) in views.iter().enumerate() {
+            let Some(function) = definitions.get(functions[index]) else {
+                continue;
+            };
+            let mut read = Vec::new();
+            names_read(&function.body, &mut read);
+            let writes = changes_container(&function.body, container);
+            if writes {
+                writers.push(stage.name);
+            }
+            if writes || read.contains(container) {
+                readers.push(stage.name);
+            }
+        }
+        if !writers.is_empty() && readers.len() >= 2 {
+            return Some(format!(
+                "workflow `{workflow}`: stages {} share the top-level `{container}`, and {} {} it. What one stage hands the next is then invisible to the before-run check. Declare output=R on the stage that produces a value and list it in inputs= of the stages that read it",
+                readers.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", "),
+                writers.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", "),
+                if writers.len() == 1 { "changes" } else { "change" },
+            ));
+        }
+    }
+    None
+}
+
+/// Whether `statements` assign an item of `name` (`name[k] = v`) or call one
+/// of its changing methods (`name.append(x)`), at any depth.
+fn changes_container(statements: &[Stmt], name: &str) -> bool {
+    fn subject_is(target: &AssignTarget, name: &str) -> bool {
+        match target {
+            AssignTarget::Name(target) => target == name,
+            AssignTarget::Subscript { value, .. } | AssignTarget::Attribute { value, .. } => {
+                subject_is(value, name)
+            }
+            _ => false,
+        }
+    }
+    fn in_expr(expr: &Expr, name: &str) -> bool {
+        if let Expr::MethodCall { receiver, method, .. } = expr {
+            let changing = matches!(
+                method.as_str(),
+                "append" | "extend" | "insert" | "pop" | "remove" | "clear" | "update" | "setdefault"
+            );
+            if changing && matches!(receiver.as_ref(), Expr::Name(receiver) if receiver == name) {
+                return true;
+            }
+            if changing {
+                if let Expr::Subscript { value, .. } = receiver.as_ref() {
+                    if matches!(value.as_ref(), Expr::Name(receiver) if receiver == name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let mut found = false;
+        for_each_child(expr, &mut |child, _| found |= in_expr(child, name));
+        found
+    }
+    statements.iter().any(|statement| {
+        let target = match statement {
+            Stmt::Assign { target, .. } | Stmt::AugAssign { target, .. } => {
+                !matches!(target, AssignTarget::Name(_)) && subject_is(target, name)
+            }
+            _ => false,
+        };
+        let mut found = false;
+        statement_exprs(statement, &mut |expr| found |= in_expr(expr, name));
+        target
+            || found
+            || match statement {
+                Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                    changes_container(body, name)
+                }
+                Stmt::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => changes_container(then_branch, name) || changes_container(else_branch, name),
+                Stmt::Try { body, handlers } => {
+                    changes_container(body, name)
+                        || handlers.iter().any(|handler| changes_container(&handler.body, name))
+                }
+                Stmt::FunctionDef(function) => changes_container(&function.body, name),
+                _ => false,
+            }
+    })
 }
 
 /// A stage whose gate only checks files that an earlier stage's gate already
@@ -471,6 +903,7 @@ struct DeclaredStage<'a> {
     findings: Option<Vec<(&'a str, &'a str)>>,
     on_fail: Option<&'a str>,
     has_when: bool,
+    has_output: bool,
 }
 
 /// Top-level `@stage` functions by function name. A function whose name is
@@ -508,6 +941,7 @@ fn declared_stages(statements: &Block) -> HashMap<&str, DeclaredStage<'_>> {
                     _ => None,
                 },
                 has_when: !matches!(stage.when, None | Some(Expr::None)),
+                has_output: !matches!(stage.output, None | Some(Expr::None)),
             },
         );
     }
@@ -705,6 +1139,7 @@ fn for_each_workflow<'a>(
                     findings: stage.findings.clone(),
                     on_fail: stage.on_fail,
                     has_when: stage.has_when,
+                    has_output: stage.has_output,
                 });
             }
             visit(name, &views, &functions);
@@ -1042,5 +1477,118 @@ mod tests {
             let program = lower_source(&ran).expect("lower");
             assert_eq!(warnings(&program.statements), Vec::<String>::new(), "{ran}");
         }
+    }
+
+    const RECORDS: &str = "class Located(Record):\n    files: list[str]\n\nclass Verdict(Record):\n    problems: list[str]\n\n";
+
+    /// A program with the two record classes, the stages, and the run.
+    fn typed(stages: &str) -> String {
+        format!("{RECORDS}workflow task:\n{stages}report = workflow_run(task)\n")
+    }
+
+    const LOCATE: &str =
+        "    stage locate(goal=\"files\", output=Located):\n        return Located(files=[\"a.py\"])\n\n";
+
+    #[test]
+    fn stage_output_mistakes_are_rejected_before_the_run() {
+        for (stages, expected) in [
+            // The body never returns its value.
+            (
+                "    stage locate(goal=\"files\", output=Located):\n        files = [\"a.py\"]\n\n".to_string(),
+                "stage `locate` declares output=Located, but its body never returns a value",
+            ),
+            // It returns another declared record.
+            (
+                "    stage locate(goal=\"files\", output=Located):\n        return Verdict(problems=[])\n\n".to_string(),
+                "stage `locate` declares output=Located, but its body returns `Verdict(...)`",
+            ),
+            // A gate that judges a returned command.
+            (
+                "    stage locate(goal=\"files\", output=Located):\n        return Located(files=[])\n        ensure command_succeeded()\n\n".to_string(),
+                "command_succeeded() with no command judges the command the stage body returns, but a stage with output= returns its record",
+            ),
+            // The value is read without listing the stage in inputs=.
+            (
+                format!("{LOCATE}    stage fix(goal=\"edit\"):\n        write_text(\"fix.txt\", locate.files[0])\n        ensure file_nonempty(\"fix.txt\")\n\n"),
+                "`locate` is the value of stage `locate`, which declares output=. A stage reads it under that name only when it lists the stage in inputs=: add \"locate\" to this stage's inputs=",
+            ),
+            // A field the record does not have.
+            (
+                format!("{LOCATE}    stage fix(goal=\"edit\", inputs=[\"locate\"]):\n        write_text(\"fix.txt\", locate.filez[0])\n        ensure file_nonempty(\"fix.txt\")\n\n"),
+                "`locate` holds a record of type Located (it is the output of stage `locate`, declared `output=Located`), and record `Located` has no field `filez`; its fields are: files",
+            ),
+        ] {
+            let detail = rejected(&typed(&stages));
+            assert!(detail.contains(expected), "{stages}\n{detail}");
+        }
+        // A stage name that a top-level function also uses.
+        let detail = rejected(&format!(
+            "def locate():\n    return 1\n\n{}",
+            typed(&format!("{LOCATE}    stage fix(goal=\"edit\", inputs=[\"locate\"]):\n        return Located(files=locate.files)\n        ensure file_nonempty(\"x\")\n\n"))
+        ));
+        assert!(
+            detail.contains("The program also defines `locate` at the top level"),
+            "{detail}"
+        );
+        // An agent loop returns no value.
+        let source = format!(
+            "def agent_loop(step):\n    return {{\"ok\": True}}\n\n{}",
+            typed("    stage locate(goal=\"files\", output=Located):\n        agent_loop()\n        ensure file_nonempty(\"x\")\n\n")
+        );
+        let detail = rejected(&source);
+        assert!(detail.contains("an agent_loop() stage returns no value"), "{detail}");
+        // A stage block needs a gate: output= or an ensure line.
+        let error = lower_source(&typed("    stage locate(goal=\"files\"):\n        x = 1\n\n"))
+            .expect_err("no gate");
+        assert!(
+            format!("{error:?}").contains("either output= naming the record type the body returns"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_field_the_stage_context_lacks_is_rejected_before_the_run() {
+        // `step.locate` for the value of stage `locate`, and a misspelling.
+        for (body, expected) in [
+            (
+                "        return Verdict(problems=step.locate.files)\n\n",
+                "stage `verify` reads `step.locate`, but the stage context has no field `locate`. The value stage `locate` returned is read under the stage's name: list \"locate\" in this stage's inputs= and write `locate.<field>`",
+            ),
+            (
+                "        return Verdict(problems=[] if step.atempt == 1 else [\"x\"])\n\n",
+                "stage `verify` reads `step.atempt`, but the stage context has no field `atempt`. Its fields are: schema,",
+            ),
+        ] {
+            let source = typed(&format!(
+                "{LOCATE}    stage verify(goal=\"check\", inputs=[\"locate\"], output=Verdict):\n{body}"
+            ));
+            let message = rejected(&source);
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_typed_hand_off_is_admitted_without_warnings() {
+        let source = typed(&format!(
+            "{LOCATE}    stage verify(goal=\"check\", inputs=[\"locate\"], output=Verdict, on_fail=\"locate\"):\n        n = 0 if step.previous is None else len(step.previous.problems)\n        return Verdict(problems=[f for f in locate.files if f.endswith(\".txt\")] + [\"x\"] * n)\n\n"
+        ));
+        let program = lower_source(&source).expect("lower");
+        validate_program(&program, &[]).expect("admitted");
+        assert_eq!(warnings(&program.statements), Vec::<String>::new());
+    }
+
+    #[test]
+    fn stages_sharing_a_top_level_dict_get_a_warning() {
+        let source = format!(
+            "state = {{\"files\": []}}\n\nworkflow task:\n    stage a(goal=\"a\"):\n        state[\"files\"] = [\"x\"]\n        write_text(\"a.txt\", \"a\")\n        ensure file_nonempty(\"a.txt\")\n\n    stage b(goal=\"b\", inputs=[\"a\"]):\n        write_text(\"b.txt\", str(len(state[\"files\"])))\n        ensure file_nonempty(\"b.txt\")\n\nrun task\n"
+        );
+        let program = lower_source(&source).expect("lower");
+        validate_program(&program, &[]).expect("admitted");
+        let found = warnings(&program.statements);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].contains("stages `a`, `b` share the top-level `state`, and `a` changes it"),
+            "{found:?}"
+        );
     }
 }
