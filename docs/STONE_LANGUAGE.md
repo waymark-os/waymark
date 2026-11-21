@@ -1012,7 +1012,7 @@ failure code.
 
 ### Type Check Before The Run
 
-Before any statement runs, one pass over the program rejects seven kinds of
+Before any statement runs, one pass over the program rejects eight kinds of
 mistake in how its steps are wired together. Each is a line that is certain
 to fail when it runs; the check reports it first, so no command or model
 call is spent reaching it. The error is a `stone_admission_error` that names
@@ -1074,6 +1074,12 @@ shape = {"snippets": list[str], "count": int}  # 5: `list` and `int` are types, 
    the comparison cannot say what it was written to say. To test whether a
    path exists, write `exists(path)`; for a command, read `result.ok` or
    `result.exit_code`.
+8. **Text read as a dict.** `get(answer, "edits")`, `answer["edits"]`, or
+   `answer.get("edits")` where `answer` is visibly a str. The usual case is
+   a model answer asked for without `output=`: `model.ask(prompt)` returns
+   the reply text, even when the prompt asks for JSON. Declare a record
+   class with the fields and pass it as `output=`; the answer is then that
+   record, read as `answer.edits`.
 
 The same pass rejects `x["field"]` where `x` is known to hold a record:
 records are read with attributes (`x.field`), and the error names the
@@ -1095,10 +1101,19 @@ value's type is visible only when it is:
 
 - a literal (`"text"`, `3`, `None`, `[...]`, `{...}`);
 - a record constructor call, `R(...)`;
-- `model.ask(..., output=R)` with `R` a record or a union of records;
+- `model.ask(..., output=R)` with `R` a record or a union of records, and
+  `model.ask(...)` without `output=`, which is a str;
 - a host builtin that returns one record (`run`, `run_tests`, `stat`, ...);
-- a call to one of the program's functions with a return annotation;
-- a field whose type the record class declares (`pack.snippets`);
+- a call to one of the program's functions with a return annotation, or
+  without one when its body ends in a `return` and every `return` in it
+  gives the same record from one of these sources (`def run_for(kind,
+  files):` whose returns are all `run_tests(...)`); this is followed one
+  function deep, not through a second unannotated function;
+- a field whose type the record class declares (`pack.snippets`), or a
+  field of a test run: `t.passed` is an int, `t.failed_tests` a list, and
+  `t.problem` a str or None (None when the run is ok), so passing
+  `t.problem` where a record field is declared `str` is rejected; write
+  `t.problem or ""`;
 - a parameter annotated with a record, or a variable whose every assignment
   in its scope is one of the record sources above, all of the same type.
 

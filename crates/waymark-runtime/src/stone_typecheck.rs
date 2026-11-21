@@ -26,6 +26,9 @@
 //! 7. **A host record compared with None.** `stat(p) is not None` and the
 //!    like: a host builtin returns its record or raises, so the comparison
 //!    never says what it was written to say (for `stat`, `exists(p)` does).
+//! 8. **Text read as a dict.** `get(x, "k")`, `x["k"]`, or `x.get(...)`
+//!    where `x` is visibly a str, most often a model answer asked for
+//!    without `output=`.
 //!
 //! The pass matches names and declared types and infers nothing else. A
 //! value's type is visible only when it is:
@@ -33,11 +36,15 @@
 //! - a literal (`"text"`, `3`, `None`, `[...]`, `{...}`);
 //! - a record constructor call, `R(...)`;
 //! - `model.ask(..., output=R)` where `R` names a record or a union of
-//!   records;
+//!   records, and `model.ask(...)` without `output=`, which is text;
 //! - a host builtin whose result is one typed record (`run`, `stat`, ...);
 //! - a call to one of the program's functions with a return annotation (the
-//!   runtime checks it when the function returns);
-//! - a field of a record whose class declares the field's type;
+//!   runtime checks it when the function returns), or without one when the
+//!   body ends in a `return` and every `return` visibly gives the same
+//!   record (`return run_tests(...)`; one level, not through another such
+//!   function);
+//! - a field of a record whose class declares the field's type, or a
+//!   `TestRun` field (`problem` is a str or None: None when the run is ok);
 //! - a parameter annotated with a record, or a variable whose every
 //!   assignment in its scope is one of the record sources above, all of the
 //!   same type.
@@ -133,6 +140,8 @@ enum Kind {
     Dict,
     /// A record of this class, or of one of the classes in this union.
     Record(String),
+    /// A value of this kind, or None (`TestRun.problem`).
+    Optional(Box<Kind>),
 }
 
 impl Kind {
@@ -146,6 +155,7 @@ impl Kind {
             Kind::List => "a list".to_string(),
             Kind::Dict => "a dict".to_string(),
             Kind::Record(name) => format!("a record of type {name}"),
+            Kind::Optional(kind) => format!("{} or None", kind.shown()),
         }
     }
 }
@@ -233,6 +243,34 @@ fn scope_bindings<'a>(statements: &'a [Stmt], out: &mut Vec<(&'a str, Binding<'a
             Stmt::FunctionDef(function) => out.push((&function.name, Binding::Def)),
             Stmt::Import { names, .. } => {
                 out.extend(names.iter().map(|import| (import.local.as_str(), Binding::Import)));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The values of the `return` statements of one function body, not of the
+/// functions defined inside it. `None` for a bare `return`.
+fn returned_exprs<'a>(statements: &'a [Stmt], out: &mut Vec<Option<&'a Expr>>) {
+    for statement in statements {
+        match statement {
+            Stmt::Return(value) => out.push(value.as_ref()),
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                returned_exprs(body, out)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                returned_exprs(then_branch, out);
+                returned_exprs(else_branch, out);
+            }
+            Stmt::Try { body, handlers } => {
+                returned_exprs(body, out);
+                for handler in handlers {
+                    returned_exprs(&handler.body, out);
+                }
             }
             _ => {}
         }
@@ -458,6 +496,7 @@ pub(crate) fn check_program(program: &Program, session: &[String]) -> Result<(),
         facts: &facts,
         scopes: Vec::new(),
         check_names: true,
+        inferring: std::cell::Cell::new(false),
     };
     let env = checker.scope_env(&program.statements, &Env::new(), Env::new());
     checker
@@ -472,6 +511,9 @@ struct Checker<'a> {
     scopes: Vec<HashSet<String>>,
     /// False inside a linked module, whose names the linker checked.
     check_names: bool,
+    /// Set while the returns of an unannotated function are read, so that
+    /// reading does not follow a second function.
+    inferring: std::cell::Cell<bool>,
 }
 
 impl<'a> Checker<'a> {
@@ -517,7 +559,8 @@ impl<'a> Checker<'a> {
 
     /// The record an expression is known to produce, whatever the variables
     /// hold: a constructor, a typed model answer, a host result, or a call
-    /// to a function annotated to return a record.
+    /// to a function annotated to return a record. Also the text of a model
+    /// answer asked for without `output=`.
     fn record_source(&self, expr: &Expr) -> Option<Known> {
         match expr {
             Expr::Call(call) if !self.is_local(&call.name) => {
@@ -528,6 +571,9 @@ impl<'a> Checker<'a> {
                     });
                 }
                 if let Some(function) = self.facts.functions.get(call.name.as_str()) {
+                    if function.return_check.is_none() && function.return_type == StoneType::Any {
+                        return self.returned_record(&call.name, function);
+                    }
                     return match self.return_kind(function)? {
                         kind @ Kind::Record(_) => Some(Known {
                             origin: return_origin(&call.name, function),
@@ -542,20 +588,68 @@ impl<'a> Checker<'a> {
                 })
             }
             Expr::MethodCall { method, named, .. } if method == "ask" => {
-                named.iter().find_map(|(keyword, value)| match (keyword.as_str(), value) {
-                    ("output", Expr::Name(ty))
-                        if self.facts.is_record_type(ty) && !self.is_local(ty) =>
-                    {
+                let Some((_, output)) = named.iter().find(|(keyword, _)| keyword == "output") else {
+                    // `ask` is only the model's method; without output= the
+                    // answer is the reply text.
+                    return Some(Known {
+                        kind: Kind::Str,
+                        origin: "`.ask(...)` without output= returns the reply text".to_string(),
+                    });
+                };
+                match output {
+                    Expr::Name(ty) if self.facts.is_record_type(ty) && !self.is_local(ty) => {
                         Some(Known {
                             kind: Kind::Record(ty.clone()),
                             origin: format!("`.ask(output={ty})` returns one"),
                         })
                     }
                     _ => None,
-                })
+                }
             }
             _ => None,
         }
+    }
+
+    /// The record an unannotated function returns, when its body ends in a
+    /// `return` and every `return` in it hands back the same record from a
+    /// source visible on that line (`return run_tests(...)`, `return
+    /// Fix(...)`). One level only: a return of another unannotated
+    /// function's call is not followed, so this stays linear.
+    fn returned_record(&self, name: &str, function: &FunctionDef) -> Option<Known> {
+        if self.inferring.get() || !matches!(function.body.last(), Some(Stmt::Return(Some(_)))) {
+            return None;
+        }
+        let mut returns = Vec::new();
+        returned_exprs(&function.body, &mut returns);
+        // A parameter named like a builtin would change what the line calls.
+        let shadowed = |expr: &Expr| match expr {
+            Expr::Call(call) => function.params.iter().any(|param| param.name == call.name),
+            _ => false,
+        };
+        self.inferring.set(true);
+        let kinds: Option<Vec<Kind>> = returns
+            .iter()
+            .map(|value| match value {
+                Some(value) if !shadowed(value) => match self.record_source(value)?.kind {
+                    kind @ Kind::Record(_) => Some(kind),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        self.inferring.set(false);
+        let kinds = kinds?;
+        let first = kinds.first()?;
+        if kinds.iter().any(|kind| kind != first) {
+            return None;
+        }
+        let Kind::Record(ty) = first else {
+            return None;
+        };
+        Some(Known {
+            kind: first.clone(),
+            origin: format!("every `return` of `{name}()` gives a {ty}"),
+        })
     }
 
     /// What a function returns, when its annotation says. The runtime
@@ -611,6 +705,12 @@ impl<'a> Checker<'a> {
                 let Kind::Record(ty) = self.known(value, env)?.kind else {
                     return None;
                 };
+                if let Some((kind, origin)) = host_field_kind(&ty, attr) {
+                    return Some(Known {
+                        kind,
+                        origin: origin.to_string(),
+                    });
+                }
                 let record = self.facts.records.get(ty.as_str())?;
                 let field = record.fields.iter().find(|field| field.name == *attr)?;
                 Some(Known {
@@ -824,7 +924,22 @@ impl<'a> Checker<'a> {
                     self.check_field(&known, &shown_expr(value), attr)?;
                 }
             }
-            Expr::Call(call) => self.check_call(call, env)?,
+            Expr::Call(call) => {
+                if call.name == "get" && !self.is_local("get") {
+                    if let Some(subject) = call.positional.first() {
+                        self.check_not_text(subject, "get(...)", env)?;
+                    }
+                }
+                self.check_call(call, env)?
+            }
+            Expr::Subscript { value, index } if matches!(index.as_ref(), Expr::String(_)) => {
+                self.check_not_text(value, "[\"...\"]", env)?;
+            }
+            Expr::MethodCall { receiver, method, .. }
+                if matches!(method.as_str(), "get" | "keys" | "items" | "values") =>
+            {
+                self.check_not_text(receiver, &format!(".{method}()"), env)?;
+            }
             Expr::MethodCall { method, named, .. } if method == "ask" => {
                 if let Some((_, Expr::Record(fields))) =
                     named.iter().find(|(keyword, _)| keyword == "output")
@@ -900,6 +1015,28 @@ impl<'a> Checker<'a> {
             }
         });
         result
+    }
+
+    /// `get(x, ...)`, `x["key"]`, or `x.get(...)` where `x` is known to be
+    /// text: a str has no keys, so the line always stops. The common case is
+    /// a model answer asked for without `output=`.
+    fn check_not_text(&self, subject: &Expr, read: &str, env: &Env) -> Result<(), ShellError> {
+        let Some(known) = self.known(subject, env) else {
+            return Ok(());
+        };
+        if known.kind != Kind::Str {
+            return Ok(());
+        }
+        let shown = shown_expr(subject);
+        let hint = if known.origin.contains(".ask(") {
+            " To get fields from the model, declare a record class with them and ask for it: `class Answer(Record): ...`, then `model.ask(..., output=Answer)` returns an Answer, read as `answer.field`."
+        } else {
+            ""
+        };
+        Err(type_error(format!(
+            "This line reads `{shown}` with {read} as if it were a dict, but `{shown}` holds {}; a str has no keys, so the program would stop here when the line runs.{hint}",
+            known.shown()
+        )))
     }
 
     /// Whether `name` here means the type: one of [`TYPE_NAMES`] that the
@@ -1208,6 +1345,9 @@ impl<'a> Checker<'a> {
     /// True when no value of `kind` is accepted where `ty` is declared
     /// (`stone_records::check`). False whenever that is not certain.
     fn type_mismatch(&self, kind: &Kind, ty: &TypeExpr) -> bool {
+        if let Kind::Optional(inner) = kind {
+            return self.type_mismatch(inner, ty) || self.type_mismatch(&Kind::None, ty);
+        }
         match ty {
             TypeExpr::Any | TypeExpr::Literal(_) => false,
             TypeExpr::Str => *kind != Kind::Str,
@@ -1253,6 +1393,9 @@ impl<'a> Checker<'a> {
 /// (`ensure_runtime_type`). `dict` accepts a record's plain form, and the
 /// attempt types are not values this pass knows.
 fn stone_type_mismatch(kind: &Kind, ty: StoneType) -> bool {
+    if let Kind::Optional(inner) = kind {
+        return stone_type_mismatch(inner, ty) || stone_type_mismatch(&Kind::None, ty);
+    }
     match ty {
         StoneType::Str => *kind != Kind::Str,
         StoneType::Int => *kind != Kind::Int,
@@ -1322,6 +1465,29 @@ fn return_text(function: &FunctionDef) -> String {
 
 /// The fix for a dict passed where a record is declared, as the runtime
 /// gives it.
+/// The kind of a host record field whose kind is the same for every value
+/// the runtime builds, with how it is known. Only `TestRun` (built in one
+/// place, `test_run_record`) is listed.
+fn host_field_kind(ty: &str, attr: &str) -> Option<(Kind, &'static str)> {
+    if ty != "TestRun" {
+        return None;
+    }
+    let kind = match attr {
+        "ok" | "timed_out" | "complete" => Kind::Bool,
+        "passed" | "failed" | "skipped" | "xfailed" => Kind::Int,
+        "runner" | "output" => Kind::Str,
+        "passed_tests" | "failed_tests" | "skipped_tests" | "command" => Kind::List,
+        "problem" => {
+            return Some((
+                Kind::Optional(Box::new(Kind::Str)),
+                "`TestRun.problem` is None when the run is ok; write `t.problem or \"\"` where text is needed",
+            ))
+        }
+        _ => return None,
+    };
+    Some((kind, "a TestRun field"))
+}
+
 fn record_hint(kind: &Kind, expected: Option<&TypeExpr>, facts: &Facts) -> String {
     match (kind, expected) {
         (Kind::Dict, Some(TypeExpr::Named(name))) if facts.records.contains_key(name.as_str()) => {
@@ -1543,6 +1709,67 @@ mod tests {
             "has_django = exists(\"/testbed/tests/runtests.py\")",
             "def f(x):\n    return x is None",
             "r = run([\"true\"])\nprint(r.ok is True, r.exit_code != 0)",
+        ]);
+    }
+
+    #[test]
+    fn a_text_answer_read_as_a_dict_is_rejected_before_the_run() {
+        assert_rejected(&[
+            (
+                "ans = model.ask(\"edits?\")\nedits = get(ans, \"edits\", [])",
+                "This line reads `ans` with get(...) as if it were a dict, but `ans` holds a str (`.ask(...)` without output= returns the reply text)",
+            ),
+            (
+                "ans = model.ask(\"edits?\", system=\"JSON only\")\nprint(ans[\"edits\"])",
+                "reads `ans` with [\"...\"] as if it were a dict",
+            ),
+            (
+                "def f():\n    ans = model.ask(\"q\")\n    if ans is None:\n        return []\n    return ans.get(\"x\")",
+                "reads `ans` with .get() as if it were a dict",
+            ),
+        ]);
+        assert_accepted(&[
+            // Parsed first, or typed with output=: not text.
+            "ans = model.ask(\"q\")\nans = json_loads(ans)\nprint(get(ans, \"x\"))",
+            "class A(Record):\n    x: str\nans = model.ask(\"q\", output=A)\nprint(ans.x)",
+            "ans = model.ask(\"q\")\nparsed = json_loads(ans)\nprint(parsed[\"x\"], ans.strip())",
+        ]);
+    }
+
+    #[test]
+    fn a_test_run_problem_where_text_is_required_is_rejected_before_the_run() {
+        assert_rejected(&[(
+            "class Baseline(Record):\n    notes: str\nb = run_tests([\"pytest\"], runner=\"pytest\")\nx = Baseline(notes=b.problem)",
+            "Baseline() field notes: expected str, got a str or None (`TestRun.problem` is None when the run is ok; write `t.problem or \"\"` where text is needed)",
+        )]);
+        assert_accepted(&[
+            "class Baseline(Record):\n    notes: str | None\nb = run_tests([\"pytest\"], runner=\"pytest\")\nx = Baseline(notes=b.problem)",
+            "class Baseline(Record):\n    notes: Optional[str]\n    failed: list[str]\n    passed: int\nb = run_tests([\"pytest\"], runner=\"pytest\")\nx = Baseline(notes=b.problem, failed=b.failed_tests, passed=b.passed)",
+            "class Baseline(Record):\n    notes: str\nb = run_tests([\"pytest\"], runner=\"pytest\")\nx = Baseline(notes=b.problem or \"\")",
+        ]);
+    }
+
+    #[test]
+    fn a_helper_that_always_returns_one_record_passes_its_type_on() {
+        let runner = "def run_for(kind, targets):\n    if kind == \"django\":\n        return run_tests([\"python\", \"tests/runtests.py\"] + targets, runner=\"django\")\n    return run_tests([\"pytest\"] + targets, runner=\"pytest\")\n";
+        assert_rejected(&[
+            (
+                &format!("{runner}class Baseline(Record):\n    notes: str\nb = run_for(\"x\", [])\nx = Baseline(notes=b.problem)"),
+                "Baseline() field notes: expected str, got a str or None",
+            ),
+            (
+                &format!("{runner}print(run_for(\"x\", []).stderr)"),
+                "record `TestRun` has no field `stderr`",
+            ),
+        ]);
+        assert_accepted(&[
+            // A path that falls off the end, a mix of records, or a value
+            // that is not a visible record leaves the result unknown.
+            "def f(k):\n    if k:\n        return run_tests([\"pytest\"], runner=\"pytest\")\nprint(f(1).stderr)",
+            "def f(k):\n    if k:\n        return run([\"ls\"])\n    return run_tests([\"pytest\"], runner=\"pytest\")\nprint(f(1).stderr)",
+            "def f(k):\n    if k:\n        return {\"stderr\": \"\"}\n    return run_tests([\"pytest\"], runner=\"pytest\")\nprint(f(1).stderr)",
+            // Not followed through a second unannotated function.
+            "def f():\n    return run_tests([\"pytest\"], runner=\"pytest\")\ndef g():\n    return f()\nprint(g().stderr)",
         ]);
     }
 

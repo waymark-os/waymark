@@ -170,17 +170,6 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     let located = |message: String, offset: Option<u32>| {
         locate_in(at_statement(wiring_error(message), offset), &program.origin)
     };
-    for (offset, statement) in program.statements.located() {
-        if let Stmt::FunctionDef(function) = statement {
-            if let Some(problem) = bound_problem(function)
-                .or_else(|| output_problem(function, &records))
-                .or_else(|| gate_problem(function))
-                .or_else(|| stage_body_problem(function))
-            {
-                return Err(located(problem, offset));
-            }
-        }
-    }
     let definitions: HashMap<&str, &FunctionDef> = program
         .statements
         .iter()
@@ -192,6 +181,18 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     // Names the program binds at the top level, other than generated ones.
     let mut top_level: HashSet<&str> = HashSet::new();
     assigned_names(&program.statements, &mut top_level);
+    for (offset, statement) in program.statements.located() {
+        if let Stmt::FunctionDef(function) = statement {
+            if let Some(problem) = bound_problem(function)
+                .or_else(|| output_problem(function, &records))
+                .or_else(|| gate_problem(function))
+                .or_else(|| stage_body_problem(function))
+                .or_else(|| handler_arity_problem(function, &definitions, &top_level))
+            {
+                return Err(located(problem, offset));
+            }
+        }
+    }
     for statement in program.statements.iter() {
         match statement {
             Stmt::FunctionDef(function) if !function.name.starts_with("__stone_workflow_") => {
@@ -320,6 +321,59 @@ fn bound_problem(function: &FunctionDef) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// A stage's `validate=`, `when=`, or `repair=` naming a top-level function
+/// that cannot be called with the one argument the runtime passes it. The
+/// runtime rejects it only when the workflow is built, after every command
+/// before `workflow_run` has run. `assigned` holds the top-level names some
+/// assignment rebinds; such a name may not hold the `def` when the stage runs.
+fn handler_arity_problem(
+    function: &FunctionDef,
+    definitions: &HashMap<&str, &FunctionDef>,
+    assigned: &HashSet<&str>,
+) -> Option<String> {
+    let stage = function.stage.as_ref()?;
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name.as_str(),
+        _ => function.name.as_str(),
+    };
+    let handlers = [
+        ("validate", &stage.validate, "the value the stage returned"),
+        ("when", &stage.when, "the stage context `step`"),
+        ("repair", &stage.repair, "the stage context `step`"),
+    ];
+    for (role, handler, argument) in handlers {
+        let Some(Expr::Name(handler)) = handler else {
+            continue;
+        };
+        if assigned.contains(handler.as_str()) {
+            continue;
+        }
+        let Some(definition) = definitions.get(handler.as_str()) else {
+            continue;
+        };
+        let required = definition
+            .params
+            .iter()
+            .filter(|parameter| parameter.default.is_none())
+            .count();
+        if (required..=definition.params.len()).contains(&1) {
+            continue;
+        }
+        let takes = match definition.params.len() {
+            0 => "takes no argument".to_string(),
+            _ => format!("needs {required} arguments"),
+        };
+        let first = definition
+            .params
+            .first()
+            .map_or("value", |parameter| parameter.name.as_str());
+        return Some(format!(
+            "stage `{name}` {role}={handler}: `{handler}` {takes}, but {role}= calls it with exactly one, {argument}. Write `def {handler}({first}):` and read what it needs from that argument"
+        ));
+    }
+    None
 }
 
 /// A gate that is, or contains, `command_succeeded()` with no command, on a
@@ -1564,6 +1618,36 @@ mod tests {
             ));
             let message = rejected(&source);
             assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_handler_that_cannot_take_its_one_argument_is_rejected_before_the_run() {
+        for (header, helper, expected) in [
+            (
+                "output=Located, validate=check",
+                "def check():\n    return []\n\n",
+                "stage `locate` validate=check: `check` takes no argument, but validate= calls it with exactly one, the value the stage returned. Write `def check(value):`",
+            ),
+            (
+                "output=Located, when=check",
+                "def check(step, extra):\n    return True\n\n",
+                "stage `locate` when=check: `check` needs 2 arguments, but when= calls it with exactly one, the stage context `step`. Write `def check(step):`",
+            ),
+        ] {
+            let source = format!(
+                "{RECORDS}{helper}workflow task:\n    stage locate(goal=\"files\", {header}):\n        return Located(files=[\"a.py\"])\n\nreport = workflow_run(task)\n"
+            );
+            let message = rejected(&source);
+            assert!(message.contains(expected), "{message}");
+        }
+        // One parameter, or one required and the rest defaulted, is fine.
+        for helper in ["def check(v):\n    return []\n\n", "def check(v, limit=3):\n    return []\n\n"] {
+            let source = format!(
+                "{RECORDS}{helper}workflow task:\n    stage locate(goal=\"files\", output=Located, validate=check):\n        return Located(files=[\"a.py\"])\n\nreport = workflow_run(task)\n"
+            );
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
         }
     }
 

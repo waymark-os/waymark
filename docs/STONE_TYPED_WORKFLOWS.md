@@ -392,8 +392,11 @@ returns a value; one that returns a record of another declared class
 (its body returns the record, not a command result); a stage that reads an
 earlier stage's value without listing it in `inputs=`; a field the record
 does not have; a stage name that is also a top-level name, which the
-stage reading it would lose; and `step.<name>` for a name the stage context
-does not have (`step.locate`, `step.atempt`).
+stage reading it would lose; `step.<name>` for a name the stage context
+does not have (`step.locate`, `step.atempt`); and a `validate=`, `when=`, or
+`repair=` function that cannot be called with exactly one argument (`def
+check():` given as `validate=check`; it receives the returned value, and
+`when=` and `repair=` receive `step`).
 
 ## Stage-Scoped Repair
 

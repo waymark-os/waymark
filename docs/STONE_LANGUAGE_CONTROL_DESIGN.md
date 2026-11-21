@@ -2724,6 +2724,29 @@ stage: that stage returns `Located(target="")` and is validated by
 `has_target`, so it can never hold. This is a logic error in the draft and
 is not a name or type mistake.
 
+Built after the trial (2026-11-20), all three "yes" rows:
+
+- A stage's `validate=`, `when=`, or `repair=` naming a top-level function
+  that cannot take exactly one argument (`stone_workflow_check`).
+- `get(x, ...)`, `x["k"]`, or `x.get(...)` where `x` is visibly text. A
+  `model.ask` answer without `output=` now counts as visibly text
+  (`stone_typecheck`, check 8).
+- The type check knows the field types of a test run. `problem` is a str
+  or None, so passing it to a field declared `str` is rejected. To catch
+  w10, which calls `run_tests` through its own helper, a call to an
+  unannotated function is now typed when the body ends in a `return` and
+  every `return` gives the same record from a visible source. This goes
+  one function deep only.
+
+Re-checked against every saved draft from e10 to e26 (330 files). The new
+rules reject exactly e26's w05, w06 and w10 (their final drafts and the
+earlier rounds with the same mistake) and nothing else. The e25 port still
+passes. Tests:
+`a_handler_that_cannot_take_its_one_argument_is_rejected_before_the_run`,
+`a_text_answer_read_as_a_dict_is_rejected_before_the_run`,
+`a_test_run_problem_where_text_is_required_is_rejected_before_the_run`,
+`a_helper_that_always_returns_one_record_passes_its_type_on`.
+
 Run data: `scratchpad/e26/` (`results.jsonl`, `pilot.log`, `report.py`).
 
 ## 6. Realistic Examples
