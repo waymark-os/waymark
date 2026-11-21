@@ -1006,7 +1006,7 @@ change = diff(since=base)
     StoneHelpEntry {
         name: "exists",
         signature: "exists(path: str) -> bool",
-        use_when: "Use to test whether a file or directory is present before reading it or to tell which kind of checkout you are in. A missing path is False; it does not raise.",
+        use_when: "Use to test whether a file or directory is present before reading it or to tell which kind of checkout you are in. A missing path is False, and so is a path through a file (`a.py/tests`); it does not raise.",
         examples: &[
             r#"has_input = exists("/app/input.txt")"#,
             r#"kind = "django" if exists("/app/tests/runtests.py") else "other""#,
@@ -2265,7 +2265,7 @@ const STONE_HELP_TOPICS: &[StoneHelpTopic] = &[
             "raise ValueError(\"msg\") raises a typed error; class ConfigError(Exception): with typed fields such as path: str defines a new one. raise \"message\" is shorthand for an intentional failure with declared code stone_raised, raise {\"message\": ..., \"code\": ..., \"detail\": ...} carries an explicit contract, and bare raise inside except rethrows the bound error with its type and fields. Use fail(...) when authoring a stable evidence or policy code directly.",
             "with follows Python block visibility: targets and body assignments remain visible after exit. For files, attempt_scope, and semantic_frontier values it performs checked cleanup on fallthrough, return, or error. Nominal lifecycle methods include scope.branch/wait_any/wait_all, child.wait/inspect/discard, root.accept, and frontier.release.",
             "Lambdas: expression-only callbacks work in sort/map/filter, e.g. lambda r: r[\"name\"].",
-            "String methods include strip/lstrip/rstrip, isdigit/isalpha/isalnum, count, find/rfind, index, split/rsplit/splitlines, replace, join, lower/upper, zfill, startswith, and endswith; split and rsplit accept optional maxsplit and default whitespace splitting.",
+            "String methods include strip/lstrip/rstrip, isdigit/isalpha/isalnum, count, find/rfind, index, split/rsplit/splitlines, replace, join, lower/upper, zfill, startswith, and endswith; split and rsplit accept optional maxsplit and default whitespace splitting; replace accepts an optional count, as in Python (`s.replace(\"a\", \"b\", 1)`).",
             "File handles support read(), readlines(), splitlines(), write(text), and close(). As in Python, for line in f and f.readlines() keep each line's \"\\n\" (use line.strip()); splitlines() drops it. with works only for open(...), attempt_scope(), and semantic_frontier().",
             "Lists support append(x), extend(xs), insert(i, x), pop(), pop(i), remove(x), clear(), reverse(), copy(), count(x), index(x), and mutating sort(key=..., reverse=...), as in Python; xs += ys extends xs in place. Lists have no add(); use a set (s = set(); s.add(x)) for unique values.",
             "Dicts support get(k, default), keys(), values(), items(), pop(k[, default]), setdefault(k, default), update(other or k=v), clear(), and copy(), as in Python; groups.setdefault(key, []).append(x) groups values. copy() is shallow: the copy shares nested lists and dicts.",

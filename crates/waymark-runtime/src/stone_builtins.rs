@@ -1838,15 +1838,34 @@ pub(crate) fn string_method_builtin(
             ))
         }
         "replace" => {
-            let [old, new] = args else {
-                return Err(stone_error(
-                    "replace",
-                    "replace() requires old and new arguments",
-                ));
+            // `s.replace(old, new)` or, as in Python, `s.replace(old, new,
+            // count)`: at most `count` replacements, all when negative.
+            let (old, new, count) = match args {
+                [old, new] => (old, new, None),
+                [old, new, Value::Int { val, .. }] => (old, new, Some(*val)),
+                [_, _, other] => {
+                    return Err(stone_error(
+                        "replace",
+                        format!(
+                            "replace() count must be an int, got {}",
+                            crate::stone_builtins::value_type_name(other)
+                        ),
+                    ))
+                }
+                _ => {
+                    return Err(stone_error(
+                        "replace",
+                        "replace() takes old and new, and an optional count: s.replace(old, new) or s.replace(old, new, 1)",
+                    ))
+                }
             };
             let old = value_to_string(old, "replace")?;
             let new = value_to_string(new, "replace")?;
-            Ok(Value::string(text.replace(&old, &new), Span::unknown()))
+            let replaced = match count {
+                Some(count) if count >= 0 => text.replacen(&old, &new, count as usize),
+                _ => text.replace(&old, &new),
+            };
+            Ok(Value::string(replaced, Span::unknown()))
         }
         "join" => {
             let [items] = args else {

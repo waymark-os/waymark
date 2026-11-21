@@ -27447,6 +27447,31 @@ emit({
     }
 
     #[test]
+    fn exists_is_false_for_a_path_through_a_file_and_replace_takes_a_count() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("exists-through-file")?;
+        // `exists("f.py/tests")` is False, as in Python, rather than a
+        // NotADirectory error; a workflow draft died on it at every task.
+        let program = lower_source(
+            r#"write_text("f.py", "x")
+emit([
+    exists("f.py/tests"),
+    exists("f.py"),
+    exists("missing/x"),
+    "tests/a/tests/b.py".replace("tests/", "", 1),
+    "aaa".replace("a", "b", -1),
+    "aaa".replace("a", "b", 0),
+])
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value, json_value!([false, true, false, "a/tests/b.py", "bbb", "aaa"]));
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
     fn the_before_run_check_knows_every_stage_context_field() -> Result<(), ShellError> {
         let (engine_state, mut stack, root) = test_engine("workflow-context-fields")?;
         // The check rejects `step.<name>` for a name not in

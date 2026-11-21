@@ -1039,7 +1039,13 @@ impl StoneFileAdapter for StdStoneFileAdapter {
         };
         match metadata {
             Ok(metadata) => Ok(Some(file_stat_from_metadata(path.to_path_buf(), &metadata))),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            // A path through a file (`a.py/tests`) is not there either, as
+            // in Python's `os.path.exists`.
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(io_stone_error("stat", error, path)),
         }
     }

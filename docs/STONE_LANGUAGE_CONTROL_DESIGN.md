@@ -2749,6 +2749,56 @@ passes. Tests:
 
 Run data: `scratchpad/e26/` (`results.jsonl`, `pilot.log`, `report.py`).
 
+**Writer rerun with the three checks (e27, done 2026-11-20).** Same writer,
+request, guide, tasks and runner as e26. The language page and `help()`
+now describe the three checks (`model.ask` without `output=` is text,
+`TestRun.problem` may be None).
+
+| | e26 | e27 |
+|---|---|---|
+| Drafts admitted in the end | 10/10 | 9/10 |
+| Admitted on the first draft | 6 | 4 |
+| Stages that return a typed value | 55 of 57 | 52 of 52 |
+| Rejections by the three new rules | — | 0 |
+| Drafts that parse a model answer with `json_loads` | 1 | 0 |
+| Runs | 130 | 117 (w09 never admitted) |
+| Resolved | 10 (8%) | 6 (5%) |
+| Died | 47 (36%) | 28 (24%) |
+| Workflow's own check passed | 10 runs, 7 resolved | 11 runs, 6 resolved |
+| Resolved although the check failed | 3 | 0 |
+
+The new rules never fired. Every model call in the nine drafts declares
+`output=`. One batch of ten drafts cannot say whether the help text caused
+that. The writer's rejections were ones seen before: functions Stone does
+not have (`hasattr`, `chr`; 7), undefined names (3), and `tuple[...]`
+annotations (2). w09 used up its six rounds on one such mistake after
+another and was not run.
+
+The resolve rate is within the spread between writer batches. In e19,
+e26 and e27 it is 5–8%, and one or two drafts account for most of it.
+The workflow's own check was right both ways this time: no run it failed
+was resolved.
+
+Deaths, 28:
+
+| Deaths | Draft | Cause | Fixed? |
+|---|---|---|---|
+| 13 | w07 | `exists("x/module.py/tests")`, a path through a file, raised NotADirectory instead of returning False | yes, runtime bug: `exists` (host and Gateway) now returns False, as Python does |
+| 8 | w06 | lists `<package>/tests` without checking that it exists | no, a draft mistake |
+| 5 | w04, w08, w10 | the model server failed four times in a row | no |
+| 2 | w02 | `s.replace("tests/", "", 1)`, a count Stone did not accept | yes: `str.replace` takes an optional count |
+
+Both fixes are runtime gaps that a Python-trained writer cannot be
+expected to know about. Neither can be caught before the run. Test:
+`exists_is_false_for_a_path_through_a_file_and_replace_takes_a_count`.
+
+A gap seen while reading these deaths: an error raised inside a stage
+body, or in a helper the body calls, names only the `workflow_run(...)`
+line. The writer and the reader then cannot see which line of the stage
+failed. Not fixed yet.
+
+Run data: `scratchpad/e27/`.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

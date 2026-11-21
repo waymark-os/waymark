@@ -1502,7 +1502,14 @@ pub(crate) fn stat_optional_record(path: &Path, span: Span) -> Result<Option<Val
     let entry = with_runtime_client(&config, |client| {
         match client.workspace_tx_stat(&config.tx, rel) {
             Ok(entry) => Ok(Some(entry)),
-            Err(GatewayClientError::Rpc { kind, .. }) if is_missing_path_kind(&kind) => Ok(None),
+            // A path through a file (`a.py/tests`, ENOTDIR) is not there
+            // either, as in Python's `os.path.exists`.
+            Err(GatewayClientError::Rpc { kind, os_code, .. })
+                if is_missing_path_kind(&kind)
+                    || file_error_type(&kind, os_code) == Some("NotADirectoryError") =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(stone_error("gateway rpc", error.to_string())),
         }
     })?;
