@@ -8409,8 +8409,9 @@ impl Evaluator<'_> {
                         raised = Some(shell_error_record(&error));
                         break;
                     }
-                    other => other
-                        .map_err(|error| self.stage_error(workflow, stage, "action", error))?,
+                    other => other.map_err(|error| {
+                        self.stage_error_after(workflow, stage, "action", error, attempt)
+                    })?,
                 };
                 self.state.workflow_attempt_error = None;
                 let action = if let Some(ty) = stage.output().ty.clone() {
@@ -8451,7 +8452,9 @@ impl Evaluator<'_> {
                             break;
                         }
                         Err(error) => {
-                            return Err(self.stage_error(workflow, stage, "action", error))
+                            return Err(self.stage_error_after(
+                                workflow, stage, "action", error, attempt,
+                            ))
                         }
                     }
                 } else {
@@ -8960,7 +8963,21 @@ impl Evaluator<'_> {
         phase: &str,
         error: ShellError,
     ) -> ShellError {
-        let reported = workflow_callback_error(workflow, stage, phase, error.clone());
+        self.stage_error_after(workflow, stage, phase, error, 0)
+    }
+
+    /// `stage_error` for the error that ends a stage's last attempt: when
+    /// the stage allows more than one, the message says which attempt it was.
+    fn stage_error_after(
+        &mut self,
+        workflow: &Workflow,
+        stage: &WorkflowStage,
+        phase: &str,
+        error: ShellError,
+        attempt: u32,
+    ) -> ShellError {
+        let attempts = (attempt > 0 && stage.max_attempts > 1).then_some((attempt, stage.max_attempts));
+        let reported = workflow_callback_error(workflow, stage, phase, error.clone(), attempts);
         self.state.error_trace.follow(&error, &reported, &stage.name);
         reported
     }
@@ -17319,6 +17336,7 @@ fn workflow_callback_error(
     stage: &WorkflowStage,
     phase: &str,
     error: ShellError,
+    attempts: Option<(u32, u32)>,
 ) -> ShellError {
     // Say what was raised, as `except` would see it, rather than the
     // internal error structure.
@@ -17335,8 +17353,12 @@ fn workflow_callback_error(
     } else {
         ""
     };
+    let attempts = match attempts {
+        Some((attempt, max)) => format!(" (attempt {attempt} of {max})"),
+        None => String::new(),
+    };
     workflow_error(format!(
-        "workflow `{}` stage `{}` {phase} raised {}: {message}{hint}",
+        "workflow `{}` stage `{}` {phase} raised {}{attempts}: {message}{hint}",
         workflow.name,
         stage.name,
         error_record_type(&record)
@@ -27757,7 +27779,11 @@ workflow_run(task)
         else {
             panic!("the last attempt's error ends the program");
         };
-        assert!(format!("{error:?}").contains("stage `only` action raised ValueError: always"), "{error:?}");
+        // The message says which attempt the error ended.
+        assert!(
+            format!("{error:?}").contains("stage `only` action raised ValueError (attempt 2 of 2): always"),
+            "{error:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

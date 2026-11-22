@@ -274,8 +274,9 @@ default) the body runs again, and the next attempt sees what went wrong:
 - `step.previous` is still the value the stage last returned, if any.
 
 After the last attempt, an error goes back under `on_fail=` or ends the
-program, as above. Errors that stop the whole run (a used-up budget) are
-never retried.
+program, as above. When it ends the program, the message names the attempt
+(``stage `fix` action raised ValueError (attempt 3 of 3): ...``). Errors
+that stop the whole run (a used-up budget) are never retried.
 
 ```python
 workflow task:
