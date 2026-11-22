@@ -83,7 +83,7 @@ pub(crate) fn excerpt(text: &str, max_chars: usize, keep: Keep, around: &[Around
                     lines
                         .iter()
                         .enumerate()
-                        .filter(|(_, line)| line.contains(needle.as_str()))
+                        .filter(|(_, line)| contains_word(line, needle))
                         .map(|(index, _)| index),
                 );
             }
@@ -130,24 +130,30 @@ pub(crate) fn excerpt(text: &str, max_chars: usize, keep: Keep, around: &[Around
             }
         }
     }
-    // Space left: widen the regions around the places, below each first
-    // (a definition continues downward), until a round adds nothing.
+    // Space left: widen the regions around the places, three lines down
+    // for each line up (a definition continues downward), until a round
+    // adds nothing.
     let placed: Vec<usize> = matched.iter().copied().filter(|&line| pick.kept[line]).collect();
-    let mut distance = window + 1;
-    while !placed.is_empty() && distance < lines.len() {
+    let (mut below, mut above) = (window + 1, window + 1);
+    while !placed.is_empty() && (below < lines.len() || above < lines.len()) {
         let mut any = false;
-        for &line in &placed {
-            if line + distance < lines.len() {
-                any |= pick.take(line + distance);
+        for _ in 0..3 {
+            for &line in &placed {
+                if line + below < lines.len() {
+                    any |= pick.take(line + below);
+                }
             }
-            if line >= distance {
-                any |= pick.take(line - distance);
+            below += 1;
+        }
+        for &line in &placed {
+            if line >= above {
+                any |= pick.take(line - above);
             }
         }
+        above += 1;
         if !any {
             break;
         }
-        distance += 1;
     }
     let fill = if around.is_empty() { keep } else { Keep::Start };
     match fill {
@@ -247,6 +253,19 @@ impl Pick<'_> {
         self.gaps = gaps;
         true
     }
+}
+
+/// `needle` occurs in `line` and does not continue an identifier at
+/// either end: `def run` matches `def run(self):`, not `def run_all():`.
+fn contains_word(line: &str, needle: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let starts_word = needle.chars().next().is_some_and(word);
+    let ends_word = needle.chars().last().is_some_and(word);
+    line.match_indices(needle).any(|(at, _)| {
+        let before_ok = !starts_word || !line[..at].chars().next_back().is_some_and(word);
+        let after_ok = !ends_word || !line[at + needle.len()..].chars().next().is_some_and(word);
+        before_ok && after_ok
+    })
 }
 
 /// Character cut for text whose lines are too long to keep whole: the
@@ -392,5 +411,26 @@ mod tests {
         let cut = excerpt(&text, 400, Keep::Start, &[], 3);
         assert!(cut.chars().count() <= 400);
         assert!(cut.len() > 400, "multi-byte text keeps more than 400 bytes");
+    }
+
+    #[test]
+    fn widens_mostly_downward_from_a_place() {
+        let mut text = numbered(400);
+        text = text.replace("line 0200 of the file", "def target(): line 0200");
+        let cut = excerpt(&text, 2400, Keep::Ends, &[Around::Text("def target".into())], 0);
+        let kept = |n: usize| cut.contains(&format!("line {n:04}"));
+        let below = (201..400).take_while(|&n| kept(n)).count();
+        let above = (1..200).rev().take_while(|&n| kept(n)).count();
+        assert!(below >= 2 * above && above > 0, "below {below}, above {above}: {cut}");
+    }
+
+    #[test]
+    fn a_name_matches_whole_words_only() {
+        let text = format!("{}def run_all():\n{}def run(self):\n{}", numbered(100), numbered(100), numbered(100));
+        let cut = excerpt(&text, 600, Keep::Ends, &[Around::Text("def run".into())], 1);
+        assert!(cut.contains("def run(self):"), "{cut}");
+        assert!(!cut.contains("def run_all"), "{cut}");
+        assert!(contains_word("x = foo.bar(1)", "bar("));
+        assert!(!contains_word("rebar(1)", "bar("));
     }
 }

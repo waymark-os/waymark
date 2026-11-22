@@ -3094,6 +3094,50 @@ the saved runs. Then a free Qwen writer trial (e30, guide in
 `scratchpad/e30/stages.md` plus `excerpt`): count hand slices left, cuts
 recorded, and resolves against e29.
 
+**Offline measurement (2026-11-22).** The runs did not log prompts, so the
+fix-step view was rebuilt from each e29 draft's code and applied to the
+files the reference fix changes, at the task's base commit (assuming the
+draft found those files: the best case for the drafts). Two drafts (w04,
+w08) send the fix model no source at all, only file names. Seven keep the
+start of the file (3,000 to 12,000 characters, or the first 200 lines),
+one the last 6,000. A fix line counts as visible if the whole line is in
+the view; a changed place (hunk) if any of its lines is. 13 tasks, 16
+files, 107 fix lines, 60 changed places.
+
+| View of the source file | fix lines | places | tasks with any | tasks with all |
+|---|---|---|---|---|
+| first 3,000 chars (w01) | 21 | 12 | 6 | 3 |
+| first 6,000 chars (w05, w06) | 30 | 19 | 8 | 4 |
+| first 200 lines, 6,000 chars (w09, w10) | 29 | 18 | 8 | 4 |
+| last 6,000 chars (w07) | 39 | 18 | 8 | 4 |
+| first 12,000 chars (w02) | 51 | 28 | 11 | 9 |
+| `excerpt` 6,000, no `around` | 40 | 21 | 9 | 5 |
+| `excerpt` 6,000, names from the issue text | 42 | 20 | 9 | 5 |
+| `excerpt` 3,000, names Qwen picked | 48 | 20 | 9 | 3 |
+| `excerpt` 6,000, names Qwen picked | 58 | 26 | 11 | 7 |
+| `excerpt` 6,000, the reference fix's function names | 63 | 30 | 12 | 8 |
+
+"Names Qwen picked": free Qwen-flash, given the issue and the file's list
+of `def`/`class` lines, named 1 to 3 to look at, as a locate step would; it
+named a function the fix changes in 9 of 13 tasks. "Names from the issue
+text": identifiers in the issue that the file defines, with no model.
+At the same 6,000 characters, `excerpt` with Qwen's names shows about
+twice the fix lines of a start cut (58 vs 30) and the whole fix in 7
+tasks instead of 4, close to a start cut twice its size. What it cannot
+reach: a fix 240 lines into a long function (scikit-learn, `def fit`),
+and a fix spread over 24 functions (sympy-12489, 45 lines).
+
+Two changes came out of the measurement, both in this note's part A.
+Regions widen three lines down for each line up (they had grown evenly;
+a matched `def` line's body is below it): with Qwen's names, 54 to 58
+fix lines at 6,000 characters and 33 to 48 at 3,000. A string in
+`around=` matches whole words only, so `def run` no longer matches seven
+`def run...` lines and `def _hermite_normal_form` no longer matches
+`_hermite_normal_form_modulo_D`; this left the 6,000 total the same
+(sympy-23413 0 to 4 fix lines, django-11087 5 to 2, where partial matches
+had landed near the fix by chance) and made which lines are kept easier
+to predict. Script: `scratchpad/m/measure.py` (this session).
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

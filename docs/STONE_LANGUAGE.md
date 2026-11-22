@@ -1335,10 +1335,11 @@ says so with `result.effects.enforced == False`.
   `[... 8,214 characters, lines 120-410, left out ...]`, so the model knows
   something is missing and where. `keep=` picks the part that survives:
   `"end"` for command and test output, `"start"`, or `"ends"`. `around=`
-  lists strings to find and line numbers; the lines around each (`lines=`
-  on each side) are kept first, then those regions widen while there is
-  room, and only then the start of the text; a first line says when
-  nothing matched. Text that fits comes back unchanged, and the result
+  lists strings to find and line numbers; a string matches as whole
+  words (`"def run"` does not match `def run_all`). The lines around each
+  place (`lines=` on each side) are kept first, then those regions widen,
+  three lines down for each line up, while there is room, and only then
+  the start of the text; a first line says when nothing matched. Text that fits comes back unchanged, and the result
   keeps the text's source labels. `model.last.cuts` lists the gaps in
   what the last `model.ask` sent, as `{input, left_out_chars, lines}`
   (`input` is the named input the gap was in, or `"prompt"`).
