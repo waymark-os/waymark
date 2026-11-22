@@ -19,11 +19,12 @@ use crate::stone_ast::{lower_source, ComprehensionClause, Expr, FormattedStringP
 const PREDICATE_CALLS: &[&str] = &[
     "all", "any", "first", "float", "int", "isinstance", "last", "len", "list", "max", "min",
     "repr", "round", "set", "sorted", "str", "sum", "tuple", "unique", "abs", "reversed",
+    "bool", "chr", "ord",
 ];
 
 /// Methods a predicate may call: string, list, dict, and set queries.
 const PREDICATE_METHODS: &[&str] = &[
-    "count", "endswith", "find", "rfind", "get", "index", "isdigit", "items", "join", "keys", "lower",
+    "count", "endswith", "find", "rfind", "get", "index", "isdigit", "isidentifier", "items", "join", "keys", "lower",
     "lstrip", "replace", "rstrip", "split", "splitlines", "startswith", "strip", "upper",
     "values",
 ];

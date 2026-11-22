@@ -957,6 +957,12 @@ fn lower_source_as(source: &str, resolve: bool, file: &str) -> Result<Program, S
             error = error.with_help(
                 "`ensure` only works directly inside a `stage` block of a `workflow`: it is that stage's gate, which the runner checks after the stage body has finished. It is not a statement, so it cannot be written in a function. Move it into the stage block, at the stage body's indentation.",
             );
+        } else if (failing_line.contains("f\"") || failing_line.contains("f'"))
+            && (failing_line.contains("{\\\"") || failing_line.contains("{\"") || failing_line.contains("{'"))
+        {
+            error = error.with_help(
+                "In an f-string, `{` starts an expression. Write a literal brace as `{{` or `}}` (f\"Return JSON: {{\\\"old\\\": ...}}\"), or build the text without an f-string; for data, pass it with message(text, inputs={...}) or model.ask(prompt, inputs={...}).",
+            );
         } else if source
             .lines()
             .any(|line| line.trim_start().starts_with("//"))
@@ -3574,6 +3580,7 @@ fn lower_expr_call(call: py::ExprCall) -> Result<Expr, ShellError> {
                     | "isdigit"
                     | "isalpha"
                     | "isalnum"
+                    | "isidentifier"
                     | "lstrip"
                     | "lower"
                     | "read"
@@ -3619,7 +3626,7 @@ fn lower_expr_call(call: py::ExprCall) -> Result<Expr, ShellError> {
             ) {
                 return Err(unsupported_message(
                     "method call",
-                    format!("unsupported method `{method}`"),
+                    unsupported_method_text(&method),
                 ));
             }
             let mut positional = positional;
@@ -4007,6 +4014,74 @@ pub(crate) fn import_suggestions_for_module(module: &str) -> &'static str {
         }
         _ => "Use help() to inspect Stone builtins and replace module APIs with typed Stone file, JSON, CSV, text, and run helpers.",
     }
+}
+
+/// The methods Stone has, by the kind of value they are called on.
+const METHODS_BY_KIND: &[(&str, &[&str])] = &[
+    (
+        "strings",
+        &[
+            "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines", "replace", "join",
+            "lower", "upper", "zfill", "startswith", "endswith", "find", "rfind", "index",
+            "count", "isdigit", "isalpha", "isalnum", "isidentifier",
+        ],
+    ),
+    (
+        "lists",
+        &["append", "extend", "insert", "pop", "remove", "index", "count", "sort", "reverse", "clear", "copy"],
+    ),
+    ("dicts", &["get", "keys", "values", "items", "update", "pop", "setdefault", "clear", "copy"]),
+    (
+        "sets",
+        &[
+            "add", "discard", "remove", "union", "intersection", "difference",
+            "symmetric_difference", "issubset", "issuperset", "isdisjoint",
+        ],
+    ),
+    ("the model", &["ask", "limit"]),
+    ("files from open()", &["read", "readlines", "write", "close"]),
+];
+
+/// Names a writer reaches for to call a model; Stone's is `model.ask`.
+const MODEL_METHOD_GUESSES: &[&str] = &[
+    "infer", "complete", "completion", "chat", "generate", "call", "invoke", "query", "prompt",
+    "predict", "ask_json", "json", "structured", "run",
+];
+
+/// The message for a method Stone does not have: what was probably meant,
+/// then the methods there are.
+pub(crate) fn unsupported_method_text(method: &str) -> String {
+    let mut text = format!("unsupported method `{method}`");
+    let runtime_fields = ["TestRun", "FileStat"].into_iter().find(|ty| {
+        crate::stone_record_access::host_record_fields(ty).is_some_and(|fields| fields.contains(&method))
+    });
+    let run_fields = ["ok", "exit_code", "stdout", "stderr", "timed_out", "command"];
+    if let Some(ty) = runtime_fields.or(run_fields.contains(&method).then_some("RunResult")) {
+        text.push_str(&format!(
+            ": `{method}` is a field of a {ty}, not a method; read it without parentheses (`x.{method}`)."
+        ));
+    } else if MODEL_METHOD_GUESSES.contains(&method) {
+        text.push_str(
+            ": to call the model, use `model.ask(prompt, output=Type)`, where Type is a record class for a typed answer (leave out output= for text).",
+        );
+    } else {
+        let known = METHODS_BY_KIND
+            .iter()
+            .flat_map(|(_, methods)| methods.iter().map(|name| name.to_string()))
+            .collect::<Vec<_>>();
+        match crate::stone_correction::nearest_names(method, &known).as_slice() {
+            [] => text.push('.'),
+            [one] => text.push_str(&format!("; did you mean `{one}`?")),
+            [one, two, ..] => text.push_str(&format!("; did you mean `{one}` or `{two}`?")),
+        }
+    }
+    let listing = METHODS_BY_KIND
+        .iter()
+        .map(|(kind, methods)| format!("{kind}: {}", methods.join(", ")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    text.push_str(&format!(" Methods Stone has, by value: {listing}. Anything else is a builtin function (help() lists them) or a field."));
+    text
 }
 
 fn unsupported_message(kind: &str, message: impl Into<String>) -> ShellError {
@@ -5377,6 +5452,30 @@ else:
         assert!(debug.contains("stone_parse_error"));
         assert!(debug.contains("Stone comments use #"));
         assert!(debug.contains("// operator is floor division"));
+    }
+
+    #[test]
+    fn a_literal_brace_in_an_f_string_is_explained() {
+        // e29 w01: the parser's own message is about a line continuation.
+        let err = lower_source("x = f\"Return JSON: {\\\"k\\\": 1}\"\n").expect_err("brace");
+        let debug = format!("{err:?}");
+        assert!(debug.contains("stone_parse_error"), "{debug}");
+        assert!(debug.contains("Write a literal brace as `{{`"), "{debug}");
+    }
+
+    #[test]
+    fn an_unknown_method_says_what_was_meant_and_what_there_is() {
+        let message = |source: &str| format!("{:?}", lower_source(source).expect_err(source));
+        let infer = message("a = model.infer(\"hi\")\n");
+        assert!(infer.contains("use `model.ask(prompt, output=Type)`"), "{infer}");
+        let field = message("d = stat(\".\").is_dir()\n");
+        assert!(field.contains("`is_dir` is a field of a FileStat, not a method"), "{field}");
+        let typo = message("ok = \"a\".isidentifer()\n");
+        assert!(typo.contains("did you mean `isidentifier`?"), "{typo}");
+        // Every message lists the methods by kind of value.
+        for text in [&infer, &field, &typo, &message("x = [].collected_is_zero()\n")] {
+            assert!(text.contains("the model: ask, limit"), "{text}");
+        }
     }
 
     #[test]

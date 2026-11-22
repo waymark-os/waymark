@@ -1312,9 +1312,9 @@ says so with `result.effects.enforced == False`.
   function. The lambda must be pure: it may use only its own parameters (and
   names its comprehensions bind), literals, comparisons, `and`/`or`/`not`,
   arithmetic, indexing, attributes, f-strings, comprehensions, the builtins
-  `abs all any first float int isinstance last len list max min repr
+  `abs all any bool chr first float int isinstance last len list max min ord repr
   reversed round set sorted str sum tuple unique`, and the methods `count
-  endswith find get index isdigit items join keys lower lstrip replace rfind
+  endswith find get index isdigit isidentifier items join keys lower lstrip replace rfind
   rstrip split splitlines startswith strip upper values`. It cannot run commands, call models,
   read files, or see the program's variables: run the command in the program
   and pass the result in. Text that does not parse, is not exactly one
@@ -1329,6 +1329,10 @@ says so with `result.effects.enforced == False`.
   ```
 - `abs(x)`: the absolute value of an int or float, as in Python; text and
   bools raise `TypeError`.
+- `bool(x)`: the truth value an `if` would use, as in Python (`bool()` is
+  False; records are True). `chr(i)` and `ord(c)` convert between a code
+  point and a one-character string, as in Python: an out-of-range code
+  point raises `ValueError`, a string of another length `TypeError`.
 - `reversed(xs)`: a new list of the same items in reverse order (a dict gives
   its keys, a string its characters). Python returns an iterator; looping,
   `list(...)`, and indexing behave the same. A set raises `TypeError`.
@@ -1374,7 +1378,7 @@ says so with `result.effects.enforced == False`.
   as `"a,b".split(",")`, `line.split(":", 1)`,
   `line.split(":", maxsplit=1)`, `line.rsplit("/", 1)`, `line.strip()`,
   `line.lstrip()`, `line.rstrip()`, `text.isdigit()`, `text.isalpha()`,
-  `text.isalnum()`, `text.find("x")`, `text.rfind("/")`,
+  `text.isalnum()`, `text.isidentifier()`, `text.find("x")`, `text.rfind("/")`,
   `text.count("x")`, `",".join(items)`, `open(path).readlines()`,
   `items.extend(other)`, `items.count(value)`, and mutating
   `items.sort(key=..., reverse=...)` are also supported.

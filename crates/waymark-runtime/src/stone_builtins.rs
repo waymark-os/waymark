@@ -1767,6 +1767,15 @@ pub(crate) fn string_method_builtin(
                 Span::unknown(),
             ))
         }
+        "isidentifier" => {
+            let [] = args else {
+                return Err(stone_error("isidentifier", "isidentifier() takes no arguments"));
+            };
+            let mut chars = text.chars();
+            let ok = chars.next().is_some_and(|ch| ch == '_' || ch.is_alphabetic())
+                && chars.all(|ch| ch == '_' || ch.is_alphanumeric());
+            Ok(Value::bool(ok, Span::unknown()))
+        }
         "isalnum" => {
             let [] = args else {
                 return Err(stone_error("isalnum", "isalnum() takes no arguments"));
@@ -2306,5 +2315,41 @@ mod python_text_tests {
             Value::int(7, span)
         );
         assert!(round_builtin(&Value::float(f64::NAN, span), None).is_err());
+    }
+}
+
+/// `chr(i)`, as in Python: a code point outside 0..=0x10FFFF, or a
+/// surrogate, raises ValueError.
+pub(crate) fn chr_builtin(value: &Value) -> Result<Value, ShellError> {
+    let Value::Int { val, .. } = value else {
+        return Err(typed_error(
+            "TypeError",
+            "chr",
+            format!("chr() takes an int, got {}", value_type_name(value)),
+        ));
+    };
+    let ch = u32::try_from(*val).ok().and_then(char::from_u32).ok_or_else(|| {
+        typed_error("ValueError", "chr", format!("chr() arg {val} is not a valid code point"))
+    })?;
+    Ok(Value::string(ch.to_string(), Span::unknown()))
+}
+
+/// `ord(c)`, as in Python: the argument must be a string of one character.
+pub(crate) fn ord_builtin(value: &Value) -> Result<Value, ShellError> {
+    let Value::String { val, .. } = value else {
+        return Err(typed_error(
+            "TypeError",
+            "ord",
+            format!("ord() takes a one-character str, got {}", value_type_name(value)),
+        ));
+    };
+    let mut chars = val.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(Value::int(ch as i64, Span::unknown())),
+        _ => Err(typed_error(
+            "TypeError",
+            "ord",
+            format!("ord() expected a character, but got a string of length {}", val.chars().count()),
+        )),
     }
 }

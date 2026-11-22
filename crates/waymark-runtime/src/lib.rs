@@ -1387,14 +1387,14 @@ emit(first(map(lambda row: row["name"], dirs)))"#,
         // Mistakes of different checks, and the same mistake twice: each is
         // named with its line, one per statement, nothing run.
         let response = guest.command_response(
-            "class Found(Record):\n    target: str\n\ndef a(x):\n    if hasattr(x, \"y\"):\n        return 1\n    return chr(3)\n\ndef b(f: Found):\n    return f[\"target\"]\n\ndef c():\n    return missing + 1\n\nwrite_text(\"ran.txt\", \"x\")\nx = hasattr(a, \"z\")\n",
+            "class Found(Record):\n    target: str\n\ndef a(x):\n    if hasattr(x, \"y\"):\n        return 1\n    return locals()\n\ndef b(f: Found):\n    return f[\"target\"]\n\ndef c():\n    return missing + 1\n\nwrite_text(\"ran.txt\", \"x\")\nx = hasattr(a, \"z\")\n",
         );
         assert_eq!(
             lines(&response["error"]),
             // In the order of the source, whichever check found them.
             vec![
                 (5, "Stone has no `hasattr`".to_string()),
-                (7, "unknown Stone function `chr`; use help() for available Stone functions".to_string()),
+                (7, "unknown Stone function `locals`; use help() for available Stone functions".to_string()),
                 (10, "`f[\"target\"]`".to_string()),
                 (13, "unknown name `missing`".to_string()),
                 (16, "Stone has no `hasattr`".to_string()),
@@ -1412,7 +1412,7 @@ emit(first(map(lambda row: row["name"], dirs)))"#,
         assert_eq!(found.iter().map(|(line, _)| *line).collect::<Vec<_>>(), vec![1, 4], "{response}");
 
         // One mistake: no `more`.
-        let response = guest.command_response("x = chr(1)\n");
+        let response = guest.command_response("x = locals()\n");
         assert!(response["error"].get("more").is_none(), "{response}");
 
         cleanup_dir(&start_dir);

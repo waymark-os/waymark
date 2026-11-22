@@ -579,10 +579,22 @@ fn validate_expr(expr: &Expr, names: &AdmissionNames) -> Result<(), ShellError> 
                         .iter()
                         .find(|(name, _)| !expected.contains(&name.as_str()))
                     {
-                        return Err(admission_error(format!(
-                            "unexpected {} keyword argument `{received}`",
-                            call.name
-                        )));
+                        let mut message = format!(
+                            "unexpected {} keyword argument `{received}`; it accepts {}",
+                            call.name,
+                            expected.join(", ")
+                        );
+                        if matches!(call.name.as_str(), "model_infer" | "model_call")
+                            && matches!(
+                                received.as_str(),
+                                "schema" | "json_schema" | "output" | "output_schema" | "response_model" | "inputs" | "system"
+                            )
+                        {
+                            message.push_str(
+                                ". For a typed answer, use `model.ask(prompt, output=Type)` with a record class (`class Edit(Record):` with typed fields) instead of a JSON schema; it also takes inputs= and system=",
+                            );
+                        }
+                        return Err(admission_error(message));
                     }
                 }
             }
@@ -897,6 +909,15 @@ mod tests {
         reject(
             "try:\n    x = 1\nexcept Exception:\n    pass",
             "discards every Exception",
+        );
+        // A JSON schema given to the model call is pointed at model.ask(output=).
+        reject(
+            "a = model_infer([{\"role\": \"user\", \"content\": \"x\"}], schema={\"type\": \"object\"})",
+            "it accepts retries, repair_prompt",
+        );
+        reject(
+            "a = model_infer([{\"role\": \"user\", \"content\": \"x\"}], schema={\"type\": \"object\"})",
+            "use `model.ask(prompt, output=Type)` with a record class",
         );
         reject(
             "try:\n    x = 1\nexcept (KeyError, ToolError):\n    pass",

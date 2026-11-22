@@ -2942,6 +2942,33 @@ that allows more than one).
 
 Run data: `scratchpad/e29/`.
 
+**Built after e29 (2026-11-22).** From the 108 failing draft rounds of the
+writer trials (e13 to e29):
+
+1. *Messages that say what to write.* An unknown method (7 rounds) now
+   says what was probably meant and lists the methods Stone has by kind of
+   value: a model-call guess (`model.infer`, `.chat`, ...) points to
+   `model.ask(prompt, output=Type)`; a field called as a method
+   (`stat(p).is_dir()`) says it is a field; a near spelling gets "did you
+   mean". `model_infer(..., schema={...})` (3 rounds) lists the keywords it
+   takes and points to `model.ask(output=R)` with a record class. A `{` in
+   an f-string followed by a quote, which the parser reports as "Expected a
+   newline after line continuation character", now says that a literal
+   brace is written `{{`. Tests: `an_unknown_method_says_what_was_meant_and_what_there_is`,
+   `a_literal_brace_in_an_f_string_is_explained`, and a case in
+   `handler_rules_run_before_evaluation`.
+2. *Missing Python builtins.* `bool()` (3 rounds), `chr()` (4), `ord()`, and
+   `str.isidentifier()` (2), as in Python. Test:
+   `bool_chr_ord_and_isidentifier_follow_python`.
+3. *Writer guide.* No e28 or e29 draft read `step.error`; the stage guide
+   for the next trial (`scratchpad/e30/stages.md`) names it, says an error
+   uses up an attempt, and its `fix` example reads `step.error` and checks
+   the go-back outcome with `isinstance` before reading its fields.
+
+A bounded model input (fit several inputs to a budget and say what was
+dropped; drafts cut text by hand 81 to 132 times per ten workflows) is
+left for its own design.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

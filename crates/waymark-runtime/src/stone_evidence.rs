@@ -42,6 +42,8 @@ const TRANSPARENT_CALLS: &[&str] = &[
     "int",
     "float",
     "bool",
+    "chr",
+    "ord",
     "list",
     "dict",
     "tuple",

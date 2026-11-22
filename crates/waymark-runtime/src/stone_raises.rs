@@ -62,6 +62,7 @@ const PURE_METHODS: &[&str] = &[
     "isdigit",
     "isalpha",
     "isalnum",
+    "isidentifier",
     "isspace",
     "zfill",
     "partition",

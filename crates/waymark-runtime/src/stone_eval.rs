@@ -4098,6 +4098,9 @@ impl Evaluator<'_> {
             "read_jsonl" => self.eval_read_jsonl_call(call),
             "round" => self.eval_round_call(call),
             "abs" => self.eval_abs_call(call),
+            "bool" => self.eval_bool_call(call),
+            "chr" => self.eval_chr_call(call),
+            "ord" => self.eval_ord_call(call),
             "message" => self.eval_message_call(call),
             "reversed" => self.eval_reversed_call(call),
             "run" => self.eval_run_call(call),
@@ -6531,6 +6534,41 @@ impl Evaluator<'_> {
         };
         let value = self.eval_expr_value(value)?.into_nu_value("abs")?;
         crate::stone_builtins::abs_builtin(&value).map(RuntimeValue::Nu)
+    }
+
+    /// `bool(x)`: the truth value an `if` would use, as in Python; `bool()`
+    /// is False.
+    fn eval_bool_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let truth = match (call.positional.as_slice(), call.named.as_slice()) {
+            ([], []) => false,
+            ([value], []) => runtime_truthy(&self.eval_expr_value(value)?, "bool")?,
+            _ => {
+                return Err(stone_typed_error(
+                    "TypeError",
+                    "bool",
+                    "bool() takes at most one argument",
+                ))
+            }
+        };
+        Ok(RuntimeValue::Nu(Value::bool(truth, Span::unknown())))
+    }
+
+    /// `chr(i)`: the one-character string for a Unicode code point.
+    fn eval_chr_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let ([value], []) = (call.positional.as_slice(), call.named.as_slice()) else {
+            return Err(stone_typed_error("TypeError", "chr", "chr() takes exactly one argument"));
+        };
+        let value = self.eval_expr_value(value)?.into_nu_value("chr")?;
+        crate::stone_builtins::chr_builtin(&value).map(RuntimeValue::Nu)
+    }
+
+    /// `ord(c)`: the Unicode code point of a one-character string.
+    fn eval_ord_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let ([value], []) = (call.positional.as_slice(), call.named.as_slice()) else {
+            return Err(stone_typed_error("TypeError", "ord", "ord() takes exactly one argument"));
+        };
+        let value = self.eval_expr_value(value)?.into_nu_value("ord")?;
+        crate::stone_builtins::ord_builtin(&value).map(RuntimeValue::Nu)
     }
 
     /// `reversed(xs)`: a new list of the same elements in reverse order (a
@@ -15172,7 +15210,7 @@ impl Evaluator<'_> {
 
             let receiver = receiver.into_nu_value("method call")?;
             match method {
-                "strip" | "lstrip" | "rstrip" | "isdigit" | "isalpha" | "isalnum" | "split"
+                "strip" | "lstrip" | "rstrip" | "isdigit" | "isalpha" | "isalnum" | "isidentifier" | "split"
                 | "rsplit" | "splitlines" | "replace" | "join" | "lower" | "upper" | "zfill"
                 | "startswith" | "endswith" => string_method_builtin(&receiver, method, &args)
                     .map(|value| labeled_result(RuntimeValue::Nu(value), label)),
@@ -15186,7 +15224,7 @@ impl Evaluator<'_> {
                 "index" => index_method_builtin(&receiver, &args).map(RuntimeValue::Nu),
                 other => Err(stone_error(
                     "method call",
-                    format!("unsupported method `{other}`"),
+                    crate::stone_ast::unsupported_method_text(other),
                 )),
             }
         })();
@@ -16547,6 +16585,9 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "read_jsonl",
     "round",
     "abs",
+    "bool",
+    "chr",
+    "ord",
     "reversed",
     "message",
     "rm",
@@ -24077,6 +24118,37 @@ emit(inc(5))
         }
 
         cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn bool_chr_ord_and_isidentifier_follow_python() -> Result<(), ShellError> {
+        let (engine_state, mut stack, _root) = test_engine("stone-bool-chr-ord")?;
+        let output = crate::stone_frontend::eval_stone_source_with_output_and_session(
+            &engine_state,
+            &mut stack,
+            concat!(
+                "class R(Record):\n    x: int\n",
+                "out = [bool(), bool(0), bool(\"\"), bool(\"x\"), bool([]), bool([0]), bool({}), bool(None), bool(R(x=0))]\n",
+                "out.append([chr(65), ord(\"A\"), ord(chr(233))])\n",
+                "out.append([\"a_1\".isidentifier(), \"1a\".isidentifier(), \"\".isidentifier(), \"a-b\".isidentifier()])\n",
+                "for bad in [lambda: chr(-1), lambda: ord(\"ab\")]:\n",
+                "    try:\n        bad()\n    except (ValueError, TypeError) as e:\n        out.append(e.type)\n",
+                "emit(out)\n",
+            ),
+            PipelineData::empty(),
+            &mut StoneSession::default(),
+        )?;
+        assert_eq!(
+            json::pipeline_to_json_value(output.pipeline, nu_protocol::Span::unknown())?,
+            json_value!([
+                false, false, false, true, false, true, false, false, true,
+                ["A", 65, 233],
+                [true, false, false, false],
+                "ValueError",
+                "TypeError"
+            ])
+        );
         Ok(())
     }
 
