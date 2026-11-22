@@ -2902,6 +2902,46 @@ runner, the fixes remain the limit (seventh and eighth trials).
 Run data: `scratchpad/e28/` (`candidates.jsonl`, `results.jsonl`,
 `pilot.log`, `rounds.py`).
 
+**Rerun after the two fixes (e29, done 2026-11-21).** Same setup as e28 on
+commit 93556d7 (result type names in annotations; the unread-result
+warning says to delete the call).
+
+| | e27 | e28 | e29 |
+|---|---|---|---|
+| Drafts admitted in the end | 9/10 | 10/10 | 10/10 |
+| Admitted on the first draft | 4 | 5 | 4 |
+| Failing rounds, all writers | 14 | 7 | 7 |
+| Runs | 117 | 130 | 130 |
+| Resolved | 6 (5%) | 5 (4%) | 17 (13%) |
+| Died | 28 (24%) | 24 (18%) | 16 (12%) |
+| Workflow's own check passed | 11 runs, 6 resolved | 5 runs, 3 resolved | 11 runs, 10 resolved |
+| Went back, then resolved | — | 2 | 7 |
+
+Two writers got the unread-result warning and both deleted the line (in
+e28 one added a model call to read it). No draft annotated a parameter
+with a result type, so the other fix was not exercised. One draft listed
+five `hasattr` probes on `step` together and the writer fixed all five in
+one repair. Three writers called model methods that do not exist
+(`model.infer`, a `schema=` keyword); each fixed it in one or two rounds.
+
+17 resolved is the most of any trial with Qwen-written workflows (e16 14,
+e19 11, e26 10), but it is spread unevenly (w03 5, w04/w07/w08/w09 0), and
+with ten writers the spread between trials is large; read it as no worse,
+not as a measured gain. When the workflow's own check passed, the task was
+resolved in 10 of 11 runs.
+
+Deaths (16): w01 searched `/testbed/src`, which most repositories do not
+have (9; `search` on a missing directory raises); w06's `fix` raised its
+own "no edits applied" in both attempts and has no `on_fail=` (4); the
+model provider returned broken JSON for the same `fix` prompt on
+pytest-5840 in two workflows, both in stages with attempts left (2); a
+directory listing of a file (1). The final error did not say how many
+attempts were used, so the run data cannot show that the attempts ran;
+it now does (`... raised ValueError (attempt 2 of 2): ...`, for a stage
+that allows more than one).
+
+Run data: `scratchpad/e29/`.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
