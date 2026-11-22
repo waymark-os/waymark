@@ -39,6 +39,10 @@ pub(super) struct AskInfo {
     /// ask through the same model value: the part a provider's prompt cache
     /// can reuse.
     pub(super) reused_messages: usize,
+    /// `{input, left_out_chars, lines}` for each gap an `excerpt()` left in
+    /// the text sent (design 5.15); `input` is the named input the gap sits
+    /// in, or "prompt".
+    pub(super) cuts: Vec<JsonValue>,
 }
 
 impl ModelValue {
@@ -84,6 +88,7 @@ impl ModelValue {
             "inputs": info.inputs,
             "messages": info.messages,
             "reused_messages": info.reused_messages,
+            "cuts": info.cuts,
         }));
     }
 }

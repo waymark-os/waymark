@@ -4099,6 +4099,7 @@ impl Evaluator<'_> {
             "round" => self.eval_round_call(call),
             "abs" => self.eval_abs_call(call),
             "bool" => self.eval_bool_call(call),
+            "excerpt" => self.eval_excerpt_call(call),
             "chr" => self.eval_chr_call(call),
             "ord" => self.eval_ord_call(call),
             "message" => self.eval_message_call(call),
@@ -6551,6 +6552,105 @@ impl Evaluator<'_> {
             }
         };
         Ok(RuntimeValue::Nu(Value::bool(truth, Span::unknown())))
+    }
+
+    /// `excerpt(text, max_chars, keep="ends", around=None, lines=3)`: the
+    /// text cut to `max_chars` characters, whole lines kept, each gap marked
+    /// (design 5.15). The result keeps the text's labels.
+    fn eval_excerpt_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let fail = |message: String| stone_typed_error("TypeError", "excerpt", message);
+        let usage = "excerpt(text, max_chars, keep=\"ends\", around=None, lines=3)";
+        let (text_expr, max_expr) = match call.positional.as_slice() {
+            [text] => (text, None),
+            [text, max] => (text, Some(max)),
+            _ => return Err(fail(format!("excerpt() takes the text and max_chars: {usage}"))),
+        };
+        let mut max_expr = max_expr;
+        let (mut keep, mut around, mut window) = (crate::stone_excerpt::Keep::Ends, Vec::new(), 3usize);
+        let mut keep_expr = None;
+        let mut around_expr = None;
+        let mut lines_expr = None;
+        for (name, value) in &call.named {
+            match name.as_str() {
+                "max_chars" if max_expr.is_none() => max_expr = Some(value),
+                "keep" => keep_expr = Some(value),
+                "around" => around_expr = Some(value),
+                "lines" => lines_expr = Some(value),
+                other => {
+                    return Err(fail(format!(
+                        "excerpt() got an unexpected keyword argument `{other}`; it accepts max_chars, keep, around, lines"
+                    )))
+                }
+            }
+        }
+        let text = self.eval_expr_value(text_expr)?;
+        let label = stone_containers::label_of(&text);
+        let text = match text.unlabeled() {
+            RuntimeValue::Nu(Value::String { val, .. }) => val,
+            RuntimeValue::Str(text) => text.text.clone(),
+            other => {
+                return Err(fail(format!(
+                    "excerpt() cuts a str, got {}; for a missing value write `excerpt(x or \"\", ...)`",
+                    runtime_type_name(&other)
+                )))
+            }
+        };
+        let Some(max_expr) = max_expr else {
+            return Err(fail(format!("excerpt() needs max_chars: {usage}")));
+        };
+        let max_chars = value_to_i64(&self.eval_expr_value(max_expr)?.into_nu_value("excerpt")?, "excerpt")?;
+        if max_chars < crate::stone_excerpt::MIN_CHARS as i64 {
+            return Err(stone_typed_error(
+                "ValueError",
+                "excerpt",
+                format!(
+                    "excerpt() max_chars must be at least {}, got {max_chars}",
+                    crate::stone_excerpt::MIN_CHARS
+                ),
+            ));
+        }
+        if let Some(expr) = keep_expr {
+            let value = self.eval_expr_value(expr)?.into_nu_value("excerpt")?;
+            let text = value.as_str().map(str::to_owned).unwrap_or_default();
+            keep = crate::stone_excerpt::Keep::parse(&text).ok_or_else(|| {
+                stone_typed_error(
+                    "ValueError",
+                    "excerpt",
+                    format!("excerpt() keep= is \"start\", \"end\", or \"ends\", got {text:?}"),
+                )
+            })?;
+        }
+        if let Some(expr) = around_expr {
+            let value = self.eval_expr_value(expr)?.into_nu_value("excerpt")?;
+            let items = match value {
+                Value::Nothing { .. } => Vec::new(),
+                Value::List { vals, .. } => vals,
+                other => vec![other],
+            };
+            for item in items {
+                around.push(match item {
+                    Value::String { val, .. } => crate::stone_excerpt::Around::Text(val),
+                    Value::Int { val, .. } if val >= 1 => crate::stone_excerpt::Around::Line(val as usize),
+                    other => {
+                        return Err(fail(format!(
+                            "excerpt() around= takes strings to find and line numbers (from 1), got {}",
+                            value_type_name(&other)
+                        )))
+                    }
+                });
+            }
+        }
+        if let Some(expr) = lines_expr {
+            let value = value_to_i64(&self.eval_expr_value(expr)?.into_nu_value("excerpt")?, "excerpt")?;
+            window = usize::try_from(value).map_err(|_| {
+                stone_typed_error("ValueError", "excerpt", "excerpt() lines= must be 0 or more")
+            })?;
+        }
+        let cut = crate::stone_excerpt::excerpt(&text, max_chars as usize, keep, &around, window);
+        Ok(labeled_result(
+            RuntimeValue::Nu(Value::string(cut, Span::unknown())),
+            label,
+        ))
     }
 
     /// `chr(i)`: the one-character string for a Unicode code point.
@@ -16588,6 +16688,7 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "bool",
     "chr",
     "ord",
+    "excerpt",
     "reversed",
     "message",
     "rm",
@@ -21640,10 +21741,35 @@ fn model_ask_info(
         .and_then(JsonValue::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let mut cuts = Vec::new();
+    for message in messages {
+        let Some(content) = message.get("content").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        for (offset, gap) in crate::stone_excerpt::find_gaps(content) {
+            // The named input the gap sits in: the last `<input name="...">`
+            // opened before it and not yet closed.
+            let before = &content[..offset];
+            let input = before
+                .rfind("<input name=\"")
+                .filter(|open| !before[*open..].contains("\n</input>"))
+                .and_then(|open| {
+                    let name = &before[open + "<input name=\"".len()..];
+                    name.find('"').map(|end| name[..end].to_string())
+                })
+                .unwrap_or_else(|| "prompt".to_string());
+            cuts.push(json!({
+                "input": input,
+                "left_out_chars": gap.chars,
+                "lines": gap.lines.map(|(first, last)| json!([first, last])),
+            }));
+        }
+    }
     stone_model::AskInfo {
         inputs,
         messages: messages.len(),
         reused_messages: model.reuse_prefix(messages),
+        cuts,
     }
 }
 
@@ -24736,6 +24862,29 @@ emit(inc(5))
         for volatile in ["\"seq\"", "\"transition_id\"", "\"duration_ms\""] {
             assert!(!asked.contains(volatile), "{volatile} in {asked}");
         }
+
+        // excerpt() marks its gaps in the text sent, whether the text goes in
+        // inputs= or into the prompt, and model.last.cuts lists them.
+        let (value, requests) = run(
+            concat!(
+                "log = \"\\n\".join([f\"case {i} ok\" for i in range(300)]) + \"\\nFAILED test_x\\n\"\n",
+                "issue = \"\\n\".join([f\"detail {i}\" for i in range(200)])\n",
+                "tail = excerpt(log, 300, keep=\"end\")\n",
+                "answer = model.ask(\"Issue:\\n\" + excerpt(issue, 400) + \"\\nWhich test failed?\", inputs={\"log\": tail})\n",
+                "emit([tail.splitlines()[-1], model.last.cuts])\n",
+            ),
+            &["test_x"],
+        );
+        let value = value?;
+        assert_eq!(value[0], json_value!("FAILED test_x"));
+        let cuts = value[1].as_array().expect("cuts");
+        assert_eq!(cuts.len(), 2, "{value}");
+        assert_eq!(cuts[0]["input"], json_value!("log"));
+        assert_eq!(cuts[0]["lines"][0], json_value!(1));
+        assert_eq!(cuts[1]["input"], json_value!("prompt"));
+        let asked = content(&requests[0], 0);
+        assert!(asked.contains("characters, lines 1-"), "{asked}");
+        assert!(asked.contains(", left out ...]"), "{asked}");
 
         // A message renders once: changing the dict afterwards changes
         // nothing that is sent, so a resent history repeats every message,

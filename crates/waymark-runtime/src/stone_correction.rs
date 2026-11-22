@@ -49,6 +49,7 @@ const KEYWORD_SCHEMAS: &[(&str, &[&str])] = &[
         &["key", "kind", "content", "status", "evidence"],
     ),
     ("context_read", &["query", "keys", "kinds", "limit"]),
+    ("excerpt", &["max_chars", "keep", "around", "lines"]),
     ("context_project", &["focus", "max_tokens", "required_keys"]),
     ("correction_apply", &["source", "correction", "candidate"]),
     ("workflow_evidence", &[]),

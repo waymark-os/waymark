@@ -816,6 +816,24 @@ first, second = pair"#],
         aliases: &[],
     },
     StoneHelpEntry {
+        name: "excerpt",
+        signature: r#"excerpt(text: str, max_chars: int, keep: "start" | "end" | "ends" = "ends", around: list[str | int] = None, lines: int = 3) -> str"#,
+        use_when: "Cut a long text to at most max_chars characters before showing it to a model, instead of slicing it (`text[:2000]`). Whole lines are kept, and each gap becomes one line such as `[... 8,214 characters, lines 120-410, left out ...]`, so the model knows something is missing and where. keep= says which part survives: \"end\" for command and test output (pytest prints its summary last), \"start\", or \"ends\" (both). around= lists strings to find and line numbers: the lines around each (lines= on each side) are kept first, then those regions widen (downward first) while there is room, and only then is the start of the text kept; use it for a source file, with the names you are looking for. A note says when nothing matched. Text that fits is returned unchanged. model.last.cuts lists the gaps in what the last model.ask sent.",
+        examples: &[
+            r#"log = "\n".join([f"test {i} ok" for i in range(400)]) + "\nFAILED test_x\n"
+tail = excerpt(log, 300, keep="end")
+emit(tail.splitlines()[-1])"#,
+            r#"src = "\n".join([f"x = {i}" for i in range(500)] + ["def target():", "    return 1"] + [f"y = {i}" for i in range(500)])
+part = excerpt(src, 400, around=["def target"], lines=2)
+emit("def target():" in part)"#,
+        ],
+        avoid: &[
+            "Do not slice text for a model with text[:N] or text[-N:]: the model cannot tell that anything is missing. Use excerpt().",
+            "Do not keep the start of a source file when the code you need is further down: name it in around=.",
+        ],
+        aliases: &[],
+    },
+    StoneHelpEntry {
         name: "chr",
         signature: "chr(code: int) -> str",
         use_when: "The one-character string for a Unicode code point, as in Python (`chr(65)` is \"A\"); ord() goes the other way.",

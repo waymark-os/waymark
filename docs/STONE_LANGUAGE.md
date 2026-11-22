@@ -1329,6 +1329,24 @@ says so with `result.effects.enforced == False`.
   ```
 - `abs(x)`: the absolute value of an int or float, as in Python; text and
   bools raise `TypeError`.
+- `excerpt(text, max_chars, keep="ends", around=None, lines=3)`: cut a long
+  text to at most `max_chars` characters for a model, instead of slicing
+  it. Whole lines are kept, and each gap becomes one line,
+  `[... 8,214 characters, lines 120-410, left out ...]`, so the model knows
+  something is missing and where. `keep=` picks the part that survives:
+  `"end"` for command and test output, `"start"`, or `"ends"`. `around=`
+  lists strings to find and line numbers; the lines around each (`lines=`
+  on each side) are kept first, then those regions widen while there is
+  room, and only then the start of the text; a first line says when
+  nothing matched. Text that fits comes back unchanged, and the result
+  keeps the text's source labels. `model.last.cuts` lists the gaps in
+  what the last `model.ask` sent, as `{input, left_out_chars, lines}`
+  (`input` is the named input the gap was in, or `"prompt"`).
+
+  ```python
+  src = excerpt(read_text(path), 6000, around=["def _cstack"])
+  log = excerpt(result.stdout, 3000, keep="end")
+  ```
 - `bool(x)`: the truth value an `if` would use, as in Python (`bool()` is
   False; records are True). `chr(i)` and `ord(c)` convert between a code
   point and a one-character string, as in Python: an out-of-range code

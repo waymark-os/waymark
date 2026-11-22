@@ -1,0 +1,396 @@
+//! `excerpt(text, max_chars, keep=, around=, lines=)`: cut a text to a size
+//! for a model, keeping whole lines, and mark every gap where it happens
+//! (design 5.15). The markers are plain text, so the cut is visible to the
+//! model however the text reaches it (a prompt built with `+`, an f-string,
+//! or `inputs=`), and `model.last.cuts` finds them again in what was sent.
+
+/// Where a text is kept when nothing else is said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    Start,
+    End,
+    Ends,
+}
+
+impl Keep {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "start" => Some(Self::Start),
+            "end" => Some(Self::End),
+            "ends" => Some(Self::Ends),
+            _ => None,
+        }
+    }
+}
+
+/// A place to keep: lines containing a string, or a 1-based line number.
+#[derive(Clone, Debug)]
+pub(crate) enum Around {
+    Text(String),
+    Line(usize),
+}
+
+/// The smallest `max_chars` accepted: room for a marker and some text.
+pub(crate) const MIN_CHARS: usize = 200;
+/// The longest a gap marker can be; reserved for each gap while choosing.
+const MARKER_RESERVE: usize = 64;
+const MARKER_OPEN: &str = "[... ";
+const MARKER_CLOSE: &str = " left out ...]";
+
+fn with_commas(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn line_marker(chars: usize, first: usize, last: usize) -> String {
+    let lines = if first == last {
+        format!("line {first}")
+    } else {
+        format!("lines {first}-{last}")
+    };
+    format!("{MARKER_OPEN}{} characters, {lines},{MARKER_CLOSE}\n", with_commas(chars))
+}
+
+fn char_marker(chars: usize) -> String {
+    format!("{MARKER_OPEN}{} characters{MARKER_CLOSE}", with_commas(chars))
+}
+
+/// Cut `text` to at most `max_chars` characters (markers included).
+/// Text that fits is returned unchanged.
+pub(crate) fn excerpt(text: &str, max_chars: usize, keep: Keep, around: &[Around], window: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let sizes: Vec<usize> = lines.iter().map(|line| line.chars().count()).collect();
+
+    // Lines that match a place, in the order the places were given.
+    let mut matched = Vec::new();
+    let mut unmatched = Vec::new();
+    for place in around {
+        let before = matched.len();
+        match place {
+            Around::Text(needle) if !needle.is_empty() => {
+                matched.extend(
+                    lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, line)| line.contains(needle.as_str()))
+                        .map(|(index, _)| index),
+                );
+            }
+            Around::Line(number) if *number >= 1 && *number <= lines.len() => matched.push(number - 1),
+            _ => {}
+        }
+        if matched.len() == before {
+            unmatched.push(match place {
+                Around::Text(needle) => format!("{needle:?}"),
+                Around::Line(number) => format!("line {number}"),
+            });
+        }
+    }
+    let note = if !around.is_empty() && matched.is_empty() {
+        format!("[excerpt: no line matches {}]\n", unmatched.join(", "))
+    } else {
+        String::new()
+    };
+    let budget = max_chars.saturating_sub(note.chars().count());
+
+    let mut pick = Pick {
+        kept: vec![false; lines.len()],
+        sizes: &sizes,
+        used: 0,
+        gaps: 1,
+        budget,
+    };
+
+    for &line in &matched {
+        // The matched line first, then its neighbours outward.
+        if !pick.take(line) {
+            continue;
+        }
+        for distance in 1..=window {
+            let mut any = false;
+            if line >= distance {
+                any |= pick.take(line - distance);
+            }
+            if line + distance < lines.len() {
+                any |= pick.take(line + distance);
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+    // Space left: widen the regions around the places, below each first
+    // (a definition continues downward), until a round adds nothing.
+    let placed: Vec<usize> = matched.iter().copied().filter(|&line| pick.kept[line]).collect();
+    let mut distance = window + 1;
+    while !placed.is_empty() && distance < lines.len() {
+        let mut any = false;
+        for &line in &placed {
+            if line + distance < lines.len() {
+                any |= pick.take(line + distance);
+            }
+            if line >= distance {
+                any |= pick.take(line - distance);
+            }
+        }
+        if !any {
+            break;
+        }
+        distance += 1;
+    }
+    let fill = if around.is_empty() { keep } else { Keep::Start };
+    match fill {
+        Keep::Start => {
+            for index in 0..lines.len() {
+                if !pick.take(index) {
+                    break;
+                }
+            }
+        }
+        Keep::End => {
+            for index in (0..lines.len()).rev() {
+                if !pick.take(index) {
+                    break;
+                }
+            }
+        }
+        Keep::Ends => {
+            let (mut low, mut high) = (0usize, lines.len());
+            let mut low_open = true;
+            let mut high_open = true;
+            while (low_open || high_open) && low < high {
+                if low_open {
+                    low_open = pick.take(low);
+                    if low_open {
+                        low += 1;
+                    }
+                }
+                if high_open && low < high {
+                    high_open = pick.take(high - 1);
+                    if high_open {
+                        high -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Whole lines could not fill half the space (a few very long lines):
+    // cut by characters instead.
+    let Pick { kept, used, .. } = pick;
+    if used * 2 < budget {
+        return note + &char_excerpt(text, total, budget, keep, &matched, &lines);
+    }
+
+    let mut out = note;
+    let mut index = 0;
+    while index < lines.len() {
+        if kept[index] {
+            out.push_str(lines[index]);
+            index += 1;
+            continue;
+        }
+        let first = index;
+        let mut chars = 0;
+        while index < lines.len() && !kept[index] {
+            chars += sizes[index];
+            index += 1;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&line_marker(chars, first + 1, index));
+    }
+    out
+}
+
+/// The lines chosen so far, their size, and the gaps between them.
+struct Pick<'a> {
+    kept: Vec<bool>,
+    sizes: &'a [usize],
+    used: usize,
+    /// Runs of lines not kept: each becomes one marker.
+    gaps: usize,
+    budget: usize,
+}
+
+impl Pick<'_> {
+    /// Keep line `index` if it fits with a marker for every gap the kept
+    /// set then has. True when the line is (now) kept.
+    fn take(&mut self, index: usize) -> bool {
+        if self.kept[index] {
+            return true;
+        }
+        let left_gap = index > 0 && !self.kept[index - 1];
+        let right_gap = index + 1 < self.kept.len() && !self.kept[index + 1];
+        let gaps = match (left_gap, right_gap) {
+            (true, true) => self.gaps + 1,
+            (false, false) => self.gaps - 1,
+            _ => self.gaps,
+        };
+        if self.used + self.sizes[index] + gaps * MARKER_RESERVE > self.budget {
+            return false;
+        }
+        self.kept[index] = true;
+        self.used += self.sizes[index];
+        self.gaps = gaps;
+        true
+    }
+}
+
+/// Character cut for text whose lines are too long to keep whole: the
+/// region around the first matched line, else by `keep`.
+fn char_excerpt(text: &str, total: usize, budget: usize, keep: Keep, matched: &[usize], lines: &[&str]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let room = budget.saturating_sub(2 * MARKER_RESERVE).max(1);
+    let (start, end) = if let Some(&line) = matched.first() {
+        let offset: usize = lines[..line].iter().map(|l| l.chars().count()).sum();
+        let start = offset.saturating_sub(room / 4);
+        (start, (start + room).min(total))
+    } else {
+        match keep {
+            Keep::Start => (0, room),
+            Keep::End => (total - room, total),
+            Keep::Ends => {
+                let head = room / 2;
+                let tail = room - head;
+                let mut out: String = chars[..head].iter().collect();
+                out.push('\n');
+                out.push_str(&char_marker(total - head - tail));
+                out.push('\n');
+                out.extend(&chars[total - tail..]);
+                return out;
+            }
+        }
+    };
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str(&char_marker(start));
+        out.push('\n');
+    }
+    out.extend(&chars[start..end]);
+    if end < total {
+        out.push('\n');
+        out.push_str(&char_marker(total - end));
+    }
+    out
+}
+
+/// One gap marker found in a text sent to a model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) chars: usize,
+    pub(crate) lines: Option<(usize, usize)>,
+}
+
+/// The gap markers in `text`, in order.
+pub(crate) fn find_gaps(text: &str) -> Vec<(usize, Gap)> {
+    let mut gaps = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find(MARKER_OPEN).map(|at| from + at) {
+        let rest = &text[start + MARKER_OPEN.len()..];
+        let Some(close) = rest.find(MARKER_CLOSE) else { break };
+        from = start + MARKER_OPEN.len() + close + MARKER_CLOSE.len();
+        let body = &rest[..close];
+        let Some((count, after)) = body.split_once(" characters") else { continue };
+        let Ok(chars) = count.replace(',', "").parse::<usize>() else { continue };
+        let range = after.trim_start_matches(',').trim().trim_end_matches(',');
+        let lines = if let Some(one) = range.strip_prefix("line ") {
+            one.parse().ok().map(|n| (n, n))
+        } else if let Some(span) = range.strip_prefix("lines ") {
+            span.split_once('-')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+        } else {
+            None
+        };
+        gaps.push((start, Gap { chars, lines }));
+    }
+    gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbered(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i:04} of the file\n")).collect()
+    }
+
+    #[test]
+    fn text_that_fits_is_unchanged() {
+        assert_eq!(excerpt("short\n", 500, Keep::Ends, &[], 3), "short\n");
+    }
+
+    #[test]
+    fn keeps_the_requested_end_and_marks_the_gap() {
+        let text = numbered(200);
+        let end = excerpt(&text, 1000, Keep::End, &[], 3);
+        assert!(end.chars().count() <= 1000, "{end}");
+        assert!(end.starts_with("[... "), "{end}");
+        assert!(end.ends_with("line 0200 of the file\n"), "{end}");
+        let start = excerpt(&text, 1000, Keep::Start, &[], 3);
+        assert!(start.starts_with("line 0001"), "{start}");
+        assert!(start.trim_end().ends_with("left out ...]"), "{start}");
+        let ends = excerpt(&text, 1000, Keep::Ends, &[], 3);
+        assert!(ends.starts_with("line 0001") && ends.ends_with("line 0200 of the file\n"), "{ends}");
+        let gaps = find_gaps(&ends);
+        assert_eq!(gaps.len(), 1, "{ends}");
+        let kept_lines = ends.lines().filter(|line| line.starts_with("line ")).count();
+        let (_, gap) = &gaps[0];
+        let (first, last) = gap.lines.expect("line range");
+        assert_eq!(last - first + 1 + kept_lines, 200);
+        assert_eq!(gap.chars, (last - first + 1) * "line 0001 of the file\n".len());
+    }
+
+    #[test]
+    fn keeps_whole_lines_around_each_place() {
+        let mut text = numbered(400);
+        text = text.replace("line 0300 of the file", "def target(): line 0300");
+        let cut = excerpt(&text, 1200, Keep::Ends, &[Around::Text("def target".into()), Around::Line(10)], 2);
+        assert!(cut.chars().count() <= 1200, "{cut}");
+        for kept in ["line 0298", "line 0299", "def target(): line 0300", "line 0301", "line 0302", "line 0008", "line 0012"] {
+            assert!(cut.contains(kept), "{kept} missing: {cut}");
+        }
+        // The rest of the space widens the regions around the places.
+        assert!(cut.contains("line 0305") && cut.contains("line 0295"), "{cut}");
+        assert!(!cut.contains("line 0150"), "{cut}");
+        assert!(!cut.contains("[excerpt:"), "{cut}");
+    }
+
+    #[test]
+    fn says_when_no_place_matched() {
+        let cut = excerpt(&numbered(300), 800, Keep::Ends, &[Around::Text("def missing".into())], 3);
+        assert!(cut.starts_with("[excerpt: no line matches \"def missing\"]\n"), "{cut}");
+        assert!(cut.chars().count() <= 800);
+    }
+
+    #[test]
+    fn very_long_lines_are_cut_by_characters() {
+        let text = "x".repeat(5000);
+        let cut = excerpt(&text, 1000, Keep::Ends, &[], 3);
+        assert!(cut.chars().count() <= 1000, "{}", cut.len());
+        let gaps = find_gaps(&cut);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].1.lines, None);
+        assert_eq!(gaps[0].1.chars + cut.chars().filter(|c| *c == 'x').count(), 5000);
+    }
+
+    #[test]
+    fn counts_characters_not_bytes() {
+        let text = "é\n".repeat(1000);
+        let cut = excerpt(&text, 400, Keep::Start, &[], 3);
+        assert!(cut.chars().count() <= 400);
+        assert!(cut.len() > 400, "multi-byte text keeps more than 400 bytes");
+    }
+}

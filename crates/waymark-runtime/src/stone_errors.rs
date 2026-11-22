@@ -139,6 +139,7 @@ pub(crate) const PURE_BUILTINS: &[&str] = &[
     "echo",
     "emit",
     "enumerate",
+    "excerpt",
     "fail",
     "first",
     "float",

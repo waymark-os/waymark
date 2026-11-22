@@ -44,6 +44,7 @@ const TRANSPARENT_CALLS: &[&str] = &[
     "bool",
     "chr",
     "ord",
+    "excerpt",
     "list",
     "dict",
     "tuple",

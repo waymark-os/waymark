@@ -2969,6 +2969,131 @@ A bounded model input (fit several inputs to a budget and say what was
 dropped; drafts cut text by hand 81 to 132 times per ten workflows) is
 left for its own design.
 
+### 5.15 Fitting Model Inputs To A Size (Part A Built 2026-11-22)
+
+**Why.** 5.13 item 2 found that what the model sees is cut by hand and
+silently. The writer trials since then show how common it is and what it
+costs.
+
+- *How often.* The twenty e28 and e29 workflows slice text 213 times. 111
+  of those are character caps (median 1,500 characters, from 50 to
+  18,000). By what is cut: source files 67 (64 keep the start), command and
+  test output 65 (38 keep the end, 27 the start), the issue text 31 (27 keep
+  the start), lists of names 22. Writers also define their own `tail()`,
+  `short()` and `clip()` helpers.
+- *What it hides.* On the 13 trial tasks, at least one place the
+  reference fix changes lies past the first 2,000 characters of its file
+  in all 13, and every place does in 8 (the deepest is 88,500 characters
+  into scikit-learn's 92,000-character `logistic.py`). Six of the 13 issues are longer than 2,000 characters
+  (Django 11087 is 9,252). Pytest prints its summary at the end, so the 27
+  output cuts that keep the start drop which tests failed.
+- *Silence.* Neither the model nor the program learns that anything was
+  left out. The model reads a file that stops mid-function as if that were
+  the file. `model.last.inputs` records what was sent, not what was cut. In
+  e24, a 14,000-character cap hid the last six SymPy places to change, and
+  it was found only by reading the run's outputs.
+- *Where the text goes.* Only 25 of the 59 `model.ask` calls in e28 and e29
+  use `inputs=`; the rest build the prompt with `+` and f-strings. A fix
+  that works only on `inputs=` misses most cuts.
+
+What this does *not* show: that cutting caused failures. Two of the
+workflows that resolved nothing (e29 w04, w07) send whole files uncut, and
+the best one (w03) caps files at 6,000 to 8,000 characters. The cost
+measured here is information the model never saw and was not told about.
+Whether showing it changes results is for a trial to say.
+
+**Goals.** In order:
+
+1. A cut is visible to the model at the place it happens, with its size
+   ("[... 8,214 characters, lines 120-410, left out ...]").
+2. A cut is recorded for the program: what was cut, from what size, to
+   what size, in `model.last`.
+3. Cutting keeps the part that matters by kind of text: the end of
+   command output, the region around named places in a source file, both
+   ends of a long issue.
+4. Several inputs fit one size limit without the program doing the
+   arithmetic; inputs that must not be cut are said once, and the call
+   fails with a recoverable error when they alone do not fit.
+
+**Proposed form.** Two parts; the first is useful alone.
+
+*Part A, `excerpt()`.* A builtin that returns a string with visible cut
+markers, usable anywhere a string is (prompt `+`, f-strings, `inputs=`):
+
+```python
+src = excerpt(read_text(path), max_chars=6000, around=["def _cstack", "_coord_matrix"])
+log = excerpt(t.output, max_chars=3000, keep="end")
+issue = excerpt(PROBLEM, max_chars=4000, keep="ends")
+```
+
+- `keep="start" | "end" | "ends"` (default `"ends"`): which part survives
+  when nothing else is said.
+- `around=[...]`: strings or line numbers. Keep whole lines around each
+  match (as `grep -C`), merging overlaps, widest first until `max_chars`;
+  the rest of the space goes to the start of the text. Matching is on text,
+  not on code structure (code facts are 5.13 item 3).
+- Each gap becomes one marker line naming its size and line range. Text
+  under `max_chars` is returned unchanged.
+- The result keeps its source labels (5.10) and carries a record of the
+  cut; `model.last.cuts` lists the cuts present in the prompt it sent, as
+  `{input, original_chars, kept_chars, gaps}` (the input name when it came
+  through `inputs=`, else `prompt`).
+
+*Part B, a size limit on the call.* `model.ask(prompt, inputs={...},
+max_input_chars=N)` (and `message(...)`): when the rendered inputs pass N,
+the runtime cuts inputs, largest first, each by its own rule, until they
+fit. An input's rule is `excerpt`'s (strings default to `"ends"`, lists
+drop trailing items with a count, records cut their longest string fields).
+`required=["issue"]` names inputs that are never cut; if those alone pass
+N, the call raises `ContextTooLarge`, an ordinary error a stage attempt can
+catch or spend. Every cut is recorded as in part A.
+
+**Choices to make.**
+
+1. *Unit: characters or tokens.* Characters are exact, stable across
+   models (so the prompt cache keeps working), and what writers already
+   write. Tokens are what the model's limit is in, but Stone has no
+   tokenizer, and an estimate (characters / 4) differs per model.
+   Recommended: characters, with `model.context_chars` later if a model's
+   limit needs exposing.
+2. *Scope: part A alone, or A and B together.* A covers every hand cut
+   seen, including prompts built with `+`. B adds fitting several inputs
+   and the required/error rule, but only for calls that use `inputs=`.
+   Recommended: build A, measure, then decide B.
+3. *How `around=` finds places.* Text matches are simple and work on any
+   file; a definition-aware form (keep the whole function containing a
+   match) is closer to what a fix needs but belongs with the code-fact
+   builtins. Recommended: text matches with a `lines=` window now.
+4. *Warn on a raw slice before a model call?* A before-run warning on
+   `text[:N]` that flows into `model.ask` would push writers to
+   `excerpt()`. Recommended: no; describe `excerpt` in help and the guide,
+   and count adoption in the next trial.
+
+**As built (part A, 2026-11-22).** The user took the recommendations:
+characters, part A first, text matches for `around=`, no warning on raw
+slices. `excerpt(text, max_chars, keep="ends", around=None, lines=3)` in
+`stone_excerpt.rs`; `model.last.cuts` reads the markers back out of the
+messages sent (`model_ask_info`), so it works for text joined into the
+prompt as well as for `inputs=`, without a new kind of label. One change
+from the proposal, found by trying it on the astropy task: after the
+`lines=` window around each match, the remaining space widens those
+regions (downward first) before any goes to the start of the file. With
+the start first, `around=["def _cstack"]` at 2,500 characters showed the
+licence header and module docstring and stopped inside `_cstack`'s
+docstring; widened, it shows all of `_cstack`, including the line the
+reference fix changes. When no place matches, the result begins with a
+note saying so. If whole lines cannot fill half the space (a few very
+long lines), it cuts by characters instead. Tests:
+`stone_excerpt::tests` and a case in
+`model_ask_renders_named_inputs_and_reports_their_sources`.
+
+**How to measure.** Offline first: on the 13 tasks, compare how many lines
+of the reference fix are visible in what the e28/e29 drafts sent versus
+what `excerpt(..., around=<names the workflow located>)` would send, using
+the saved runs. Then a free Qwen writer trial (e30, guide in
+`scratchpad/e30/stages.md` plus `excerpt`): count hand slices left, cuts
+recorded, and resolves against e29.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
