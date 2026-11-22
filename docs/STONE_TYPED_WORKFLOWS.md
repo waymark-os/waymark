@@ -100,7 +100,9 @@ For each stage, `workflow_run`:
 
 1. checks evidence before taking an action;
 2. skips an already-satisfied stage;
-3. invokes the action at most `max_attempts` times;
+3. invokes the action at most `max_attempts` times; an action that raises
+   an error, or returns a value of the wrong type, uses up an attempt like
+   one whose evidence does not hold (see "Errors and attempts");
 4. checks evidence after every action;
 5. optionally invokes the repair handler, then checks evidence again;
 6. advances only after a satisfied evidence check;
@@ -246,8 +248,9 @@ the earlier stage `fix` and runs forward from there again.
   used up the workflow ends failed at that stage, as it would without
   `on_fail`.
 - An error the stage's body raises (its own `raise`, a failed `edit`, a
-  missing file, a mistake in its code) is a failure of the stage too: no
-  further attempt is made, and the workflow goes back. The summary says
+  missing file, a mistake in its code) is a failure of the stage too. With
+  attempts left the stage runs again (see "Errors and attempts"); after
+  the last attempt the workflow goes back. The summary says
   `the stage body raised ValueError: ... (line 14: raise ValueError(...))`,
   naming the line that raised it, and `step.returned.outcome` is
   the error record (`type`, `message`, ...). When the returns are used up
@@ -256,6 +259,32 @@ the earlier stage `fix` and runs forward from there again.
   error end the program, as before; its `error.trace` goes from the
   `workflow_run` line into the stage (a frame whose `function` is
   `stage <name>`) and on into any function the stage called.
+
+**Errors and attempts.** An error the stage's body raises, or a value of
+the wrong type it returns under `output=`, uses up an attempt, as a gate
+that does not hold does. While attempts remain (`max_attempts`, 1 by
+default) the body runs again, and the next attempt sees what went wrong:
+
+- `step.error` is the error the previous attempt raised, as `except
+  Exception as e` would see it (`step.error.type`, `step.error.message`),
+  or None when the previous attempt returned (or on the first attempt);
+- `step.evidence.summary` says the same in a sentence that names the line,
+  `the stage body raised KeyError: dict has no key `k` (line 12: x =
+  d["k"])`, as it gives a failed gate's summary after one;
+- `step.previous` is still the value the stage last returned, if any.
+
+After the last attempt, an error goes back under `on_fail=` or ends the
+program, as above. Errors that stop the whole run (a used-up budget) are
+never retried.
+
+```python
+workflow task:
+    stage fix(goal="edit", inputs=["locate"], output=FixDone, max_attempts=3):
+        hint = "" if step.error is None else f"The last try failed: {step.evidence.summary}"
+        plan = model.ask(f"Edit {locate.target}. {hint}", output=Edit)
+        edit("/testbed/" + locate.target, plan.old, plan.new)
+        return FixDone(diff=run(["git", "-C", "/testbed", "diff"]).stdout)
+```
 
 **`when=f`.** `f(step)` is called each time the stage is reached, before
 its first evidence check. It must return `True` or `False`. On `False` the
@@ -360,8 +389,9 @@ report = workflow_run(solve)
   it, and the error says to add it. When `when=` may skip the producer, the
   name is `None` in that case.
 - **Wrong type.** A body that ends without returning a value, or returns
-  another type, is an error of the stage's body: with `on_fail=` the
-  workflow goes back with the error in `step.returned.summary`; without, the
+  another type, is an error of the stage's body: it uses up an attempt (see
+  "Errors and attempts"); after the last one, with `on_fail=` the workflow
+  goes back with the error in `step.returned.summary`, and without, the
   program stops, naming the stage, the declared type, and what came back.
 - **Its own last value** is `step.previous` (None the first time): the
   value the stage's body returned when it last ran, whether or not its gate
@@ -384,7 +414,13 @@ report = workflow_run(solve)
   are the records as the stages returned them (`isinstance(v, Verdict)` is
   true, and they can be passed where a `Verdict` is expected), but the
   before-run check does not know their types; only input names are typed
-  before the run.
+  before the run. `report.outputs.<stage>` is None for a stage that never
+  returned, so test it with `is not None` before reading its fields;
+  `step.returned.outcome` is the error's record instead when the stage
+  that went back raised, so test it with `isinstance(outcome, Verdict)`.
+  `hasattr` and `getattr` are not in Stone; the check that rejects them
+  says, for the value probed, which of these it is and what its fields
+  are.
 - `output=` is for stages written as code. An `agent_loop()` stage hands on
   its recorded findings instead (see "Explicit typed stage inputs").
 

@@ -248,6 +248,9 @@ pub(crate) fn locate_in(error: ShellError, origin: &Origin) -> ShellError {
                 if let Some(offset) = inner.msg.strip_prefix('@').and_then(|o| o.parse().ok()) {
                     inner.msg = location_frame(file, offset).into();
                 }
+            } else if inner.code.as_ref() == MORE_MISTAKES_CODE {
+                let more = std::mem::take(&mut inner.inner);
+                inner.inner = more.into_iter().map(|mistake| locate_in(mistake, origin)).collect();
             }
         }
     }
@@ -266,6 +269,121 @@ pub(crate) fn error_location_of(error: &GenericError) -> Option<serde_json::Valu
 
 pub(crate) fn is_location_marker(error: &ShellError) -> bool {
     matches!(error, ShellError::Generic(generic) if generic.code.as_ref() == SOURCE_LOCATION_CODE)
+}
+
+/// The code of the inner error that holds the further mistakes a check
+/// found after the first: the program is reported with all of them, so a
+/// writer can correct them in one round.
+pub(crate) const MORE_MISTAKES_CODE: &str = "stone_more_mistakes";
+/// At most this many mistakes are reported together.
+const MAX_MISTAKES: usize = 12;
+
+pub(crate) fn is_more_mistakes(error: &ShellError) -> bool {
+    matches!(error, ShellError::Generic(generic) if generic.code.as_ref() == MORE_MISTAKES_CODE)
+}
+
+/// The mistakes a check has found so far. Each check carries on after a
+/// mistake with the next statement, whose checking does not depend on the
+/// one that failed; only one mistake per statement is kept, so a mistake
+/// is not reported again by a later check as something else.
+#[derive(Default)]
+pub(crate) struct Mistakes(Vec<ShellError>);
+
+impl Mistakes {
+    /// Add `error`, and the further mistakes it carries.
+    pub(crate) fn push(&mut self, error: ShellError) {
+        for mistake in split_mistakes(error) {
+            if self.0.len() >= MAX_MISTAKES {
+                return;
+            }
+            let at = match &mistake {
+                ShellError::Generic(generic) => location_marker(generic),
+                _ => None,
+            };
+            let seen = at.is_some()
+                && self.0.iter().any(|known| match known {
+                    ShellError::Generic(generic) => location_marker(generic) == at,
+                    _ => false,
+                });
+            if !seen {
+                self.0.push(mistake);
+            }
+        }
+    }
+
+    /// Keep the error of `result`, if any; the value otherwise.
+    pub(crate) fn keep<T>(&mut self, result: Result<T, ShellError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.push(error);
+                None
+            }
+        }
+    }
+
+    /// The mistakes in the order of the source: the program's lines first,
+    /// then each module's.
+    pub(crate) fn in_source_order(mut self) -> Self {
+        let key = |error: &ShellError| -> (bool, String, u64) {
+            let frame = match error {
+                ShellError::Generic(generic) => error_location_of(generic),
+                _ => None,
+            };
+            match frame {
+                Some(frame) => {
+                    let file = frame["file"].as_str().unwrap_or_default().to_string();
+                    (file != PROGRAM_FILE, file, frame["line"].as_u64().unwrap_or(u64::MAX))
+                }
+                None => (true, String::new(), u64::MAX),
+            }
+        };
+        self.0.sort_by_cached_key(key);
+        self
+    }
+
+    /// The first mistake, carrying the others; Ok when there were none.
+    pub(crate) fn finish(self) -> Result<(), ShellError> {
+        let mut mistakes = self.0.into_iter();
+        let Some(first) = mistakes.next() else {
+            return Ok(());
+        };
+        let more: Vec<ShellError> = mistakes.collect();
+        match first {
+            ShellError::Generic(mut generic) if !more.is_empty() => {
+                let mut holder = GenericError::new_internal(
+                    "further mistakes",
+                    format!("{} more mistake(s) found before the run", more.len()),
+                )
+                .with_code(MORE_MISTAKES_CODE);
+                holder.inner = more;
+                generic.inner.push(ShellError::Generic(holder));
+                Err(ShellError::Generic(generic))
+            }
+            first => Err(first),
+        }
+    }
+}
+
+/// `error` and the further mistakes it carries, each on its own.
+fn split_mistakes(error: ShellError) -> Vec<ShellError> {
+    let ShellError::Generic(mut generic) = error else {
+        return vec![error];
+    };
+    let mut more = Vec::new();
+    generic.inner.retain_mut(|inner| {
+        if is_more_mistakes(inner) {
+            if let ShellError::Generic(holder) = inner {
+                more.append(&mut holder.inner);
+            }
+            false
+        } else {
+            true
+        }
+    });
+    let mut all = vec![ShellError::Generic(generic)];
+    all.extend(more);
+    all
 }
 
 /// Where a piece of code came from. Metadata: always equal.
@@ -2881,11 +2999,18 @@ fn lower_with(with_stmt: py::StmtWith) -> Result<Stmt, ShellError> {
 
 fn lower_stmt_block(statements: Vec<py::Stmt>) -> Result<Block, ShellError> {
     let mut block = Block::new();
+    // A statement that cannot be lowered does not stop the others: every
+    // such statement is reported together.
+    let mut mistakes = Mistakes::default();
     for statement in statements {
         let offset = u32::from(ruff_text_size::Ranged::start(&statement));
-        let lowered = lower_stmt(statement).map_err(|err| at_statement(err, Some(offset)))?;
-        block.push_at(lowered, offset);
+        if let Some(lowered) =
+            mistakes.keep(lower_stmt(statement).map_err(|err| at_statement(err, Some(offset))))
+        {
+            block.push_at(lowered, offset);
+        }
     }
+    mistakes.in_source_order().finish()?;
     Ok(block)
 }
 

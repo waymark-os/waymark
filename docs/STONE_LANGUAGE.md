@@ -48,6 +48,15 @@ In a `workflow` block the frame names the line as written, for example the
 the end of the file, such as an unclosed bracket, names the last line with
 code.
 
+Such an error reports every mistake found, not only the first, so they can
+all be corrected at once: the first is the error itself, and `error.more`
+lists the others, each with its own `detail` and one-frame `trace`, in the
+order of the source. At most one mistake is reported per statement, and at
+most twelve in all. A syntax error stops the reading of the program, so it
+comes alone; a form Stone does not support (a `tuple[...]` annotation,
+`global`) is reported together with the others of its kind, but before the
+other checks run.
+
 The last frame is where the error happened. Locations are statements, not
 expressions: an error inside a long expression names the statement's first
 line. A program that uses `workflow` block syntax is numbered after the
@@ -665,7 +674,10 @@ emit(str(plan.steps[0]))  # Step(title='read the failing test', done=True)
   `TreeDiff`), and
   `isinstance(x, RunResult)` is true only for a result the runtime returned,
   never for a dict or record with the same fields. A library can therefore
-  accept a `RunResult` or `TestRun` as evidence that a command ran. Name-keyed maps such as `findings` and `stage_outputs`
+  accept a `RunResult` or `TestRun` as evidence that a command ran. These
+  names also work as annotations (`def failures(t: TestRun) -> list[str]:`,
+  `s: FileStat | None`), with the same rule: only a result the runtime
+  returned passes. Name-keyed maps such as `findings` and `stage_outputs`
   are dicts whose values are records:
   `step.stage_outputs["inspect"].findings["layout"].value`.
 - Record names are global, like error classes. A module may define records;
@@ -1014,7 +1026,7 @@ failure code.
 
 ### Type Check Before The Run
 
-Before any statement runs, one pass over the program rejects eight kinds of
+Before any statement runs, one pass over the program rejects nine kinds of
 mistake in how its steps are wired together. Each is a line that is certain
 to fail when it runs; the check reports it first, so no command or model
 call is spent reaching it. The error is a `stone_admission_error` that names
@@ -1082,6 +1094,12 @@ shape = {"snippets": list[str], "count": int}  # 5: `list` and `int` are types, 
    the reply text, even when the prompt asks for JSON. Declare a record
    class with the fields and pass it as `output=`; the answer is then that
    record, read as `answer.edits`.
+9. **A field probe.** `hasattr(x, "f")` and `getattr(x, "f")`. A value's
+   fields are fixed by its type, so there is nothing to probe; the error
+   says what `x` holds where the source shows it: a record's fields and
+   whether `f` is one; that `report.outputs.<stage>` is None for a stage
+   that never returned (`is not None`); that `step.returned.outcome` is a
+   stage's record or an error's (`isinstance`); or the fields of `step`.
 
 The same pass rejects `x["field"]` where `x` is known to hold a record:
 records are read with attributes (`x.field`), and the error names the

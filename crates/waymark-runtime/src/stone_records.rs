@@ -243,6 +243,9 @@ pub(super) enum TypeSpec {
     /// An error type used as a value (`ValueError`, `error.type`). It is
     /// only a value: annotations name error types through records instead.
     Error(Rc<str>),
+    /// A result only the runtime makes (`TestRun`, `RunResult`, `FileStat`,
+    /// ...), by name. Only a record the runtime returned matches it.
+    Host(Rc<str>),
 }
 
 impl TypeSpec {
@@ -301,6 +304,7 @@ impl TypeSpec {
             TypeSpec::Record(record) => record.name.clone(),
             TypeSpec::Model => "Model".to_string(),
             TypeSpec::Error(name) => name.to_string(),
+            TypeSpec::Host(name) => name.to_string(),
         }
     }
 }
@@ -312,6 +316,7 @@ pub(super) fn same_type(left: &TypeSpec, right: &TypeSpec) -> bool {
         | (TypeSpec::Dict(left), TypeSpec::Dict(right)) => same_type(left, right),
         (TypeSpec::Literal(left), TypeSpec::Literal(right)) => left == right,
         (TypeSpec::Error(left), TypeSpec::Error(right)) => left == right,
+        (TypeSpec::Host(left), TypeSpec::Host(right)) => left == right,
         (TypeSpec::Union(left), TypeSpec::Union(right)) => {
             left.len() == right.len() && left.iter().zip(right.iter()).all(|(l, r)| same_type(l, r))
         }
@@ -374,11 +379,17 @@ impl TypeTable {
                 }
                 spec
             }
-            TypeExpr::Named(name) => self.get(name).cloned().ok_or_else(|| {
-                format!(
-                    "unknown type `{name}`. Types are str, int, float, bool, None, Any, list[T], dict[str, T], Literal[...], A | B, a record class (`class {name}(Record):`), or an alias assigned at the top level (`{name} = A | B`)"
-                )
-            })?,
+            TypeExpr::Named(name) => match self.get(name) {
+                Some(spec) => spec.clone(),
+                None if crate::stone_record_access::HOST_RECORD_TYPES.contains(&name.as_str()) => {
+                    TypeSpec::Host(Rc::from(name.as_str()))
+                }
+                None => {
+                    return Err(format!(
+                        "unknown type `{name}`. Types are str, int, float, bool, None, Any, list[T], dict[str, T], Literal[...], A | B, a record class (`class {name}(Record):`), a runtime result type (TestRun, RunResult, FileStat, ...), or an alias assigned at the top level (`{name} = A | B`)"
+                    ))
+                }
+            },
         })
     }
 }
@@ -463,6 +474,7 @@ pub(super) fn check(
         RuntimeValue::Record(record) => match ty {
             TypeSpec::Any => Ok(()),
             TypeSpec::Record(expected) if Rc::ptr_eq(expected, &record.ty) => Ok(()),
+            TypeSpec::Host(name) if record.ty.host && record.ty.name == **name => Ok(()),
             TypeSpec::Union(members) => check_union(value, members, table),
             _ => Err(mismatch(ty, &record.ty.name)),
         },
@@ -571,7 +583,7 @@ fn check_plain(value: &Value, ty: &TypeSpec) -> Result<(), TypeIssue> {
             }
             false
         }
-        TypeSpec::Model | TypeSpec::Error(_) => false,
+        TypeSpec::Model | TypeSpec::Error(_) | TypeSpec::Host(_) => false,
     };
     if ok {
         Ok(())
@@ -937,6 +949,8 @@ pub(super) fn isinstance(value: &RuntimeValue, ty: &TypeSpec) -> Result<bool, St
         TypeSpec::Float => matches!(value, RuntimeValue::Nu(Value::Float { .. })),
         TypeSpec::Bool => matches!(value, RuntimeValue::Nu(Value::Bool { .. })),
         TypeSpec::Model => matches!(value, RuntimeValue::Model(_)),
+        TypeSpec::Host(name) => matches!(value, RuntimeValue::Record(record)
+            if record.ty.host && record.ty.name == **name),
         // The evaluator answers error types, which need the class table.
         TypeSpec::Error(_) => false,
         TypeSpec::List(element) if matches!(**element, TypeSpec::Any) => {
@@ -1136,7 +1150,7 @@ fn convert(
         }
         TypeSpec::Record(record) => convert_record(value, record, table, issues),
         TypeSpec::Union(members) => convert_union(value, ty, members, table, issues),
-        TypeSpec::Model | TypeSpec::Error(_) => wrong(issues),
+        TypeSpec::Model | TypeSpec::Error(_) | TypeSpec::Host(_) => wrong(issues),
     }
 }
 
@@ -1308,6 +1322,7 @@ fn schema_word(ty: &TypeSpec) -> String {
         TypeSpec::Record(record) => format!("a {} object", record.name),
         TypeSpec::Model => "a model".to_string(),
         TypeSpec::Error(name) => format!("a {name} error type"),
+        TypeSpec::Host(name) => format!("a {name} result"),
     }
 }
 
@@ -1407,6 +1422,9 @@ pub(super) fn python_types(ty: &TypeSpec, table: &TypeTable) -> Result<String, S
             TypeSpec::Error(_) => Err(record_error(
                 "a model answer cannot contain an error type; use a str field",
             )),
+            TypeSpec::Host(name) => Err(record_error(&format!(
+                "a model answer cannot contain a {name}: only the runtime makes one; use a record of plain fields"
+            ))),
             _ => Ok(()),
         }
     }
@@ -1533,6 +1551,11 @@ fn schema_for(
             return Err(record_error(
                 "a model answer cannot contain an error type; use a str field",
             ))
+        }
+        TypeSpec::Host(name) => {
+            return Err(record_error(&format!(
+                "a model answer cannot contain a {name}: only the runtime makes one; use a record of plain fields"
+            )))
         }
     })
 }

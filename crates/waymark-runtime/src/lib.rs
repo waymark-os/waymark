@@ -1369,6 +1369,57 @@ emit(first(map(lambda row: row["name"], dirs)))"#,
     }
 
     #[test]
+    fn every_mistake_found_before_the_run_is_reported_together() -> Result<(), ShellError> {
+        let start_dir = test_root("more-mistakes");
+        fs::create_dir_all(&start_dir).expect("create start dir");
+        let mut guest = StoneGuest::new(start_dir.clone())?;
+        let lines = |error: &serde_json::Value| -> Vec<(i64, String)> {
+            std::iter::once(error)
+                .chain(error["more"].as_array().into_iter().flatten())
+                .map(|mistake| {
+                    let detail = mistake["detail"].as_str().unwrap_or_default();
+                    let words = detail.split(':').next().unwrap_or_default().to_string();
+                    (mistake["trace"][0]["line"].as_i64().unwrap_or(0), words)
+                })
+                .collect()
+        };
+
+        // Mistakes of different checks, and the same mistake twice: each is
+        // named with its line, one per statement, nothing run.
+        let response = guest.command_response(
+            "class Found(Record):\n    target: str\n\ndef a(x):\n    if hasattr(x, \"y\"):\n        return 1\n    return chr(3)\n\ndef b(f: Found):\n    return f[\"target\"]\n\ndef c():\n    return missing + 1\n\nwrite_text(\"ran.txt\", \"x\")\nx = hasattr(a, \"z\")\n",
+        );
+        assert_eq!(
+            lines(&response["error"]),
+            // In the order of the source, whichever check found them.
+            vec![
+                (5, "Stone has no `hasattr`".to_string()),
+                (7, "unknown Stone function `chr`; use help() for available Stone functions".to_string()),
+                (10, "`f[\"target\"]`".to_string()),
+                (13, "unknown name `missing`".to_string()),
+                (16, "Stone has no `hasattr`".to_string()),
+            ],
+            "{response}"
+        );
+        assert!(response["error"].get("related").is_none(), "{response}");
+        assert!(!start_dir.join("ran.txt").exists());
+
+        // Forms Stone cannot lower are all named too.
+        let response = guest.command_response(
+            "def a(x) -> tuple[str, str]:\n    return [x, x]\n\ndef b(x) -> tuple[str, str]:\n    return [x, x]\n",
+        );
+        let found = lines(&response["error"]);
+        assert_eq!(found.iter().map(|(line, _)| *line).collect::<Vec<_>>(), vec![1, 4], "{response}");
+
+        // One mistake: no `more`.
+        let response = guest.command_response("x = chr(1)\n");
+        assert!(response["error"].get("more").is_none(), "{response}");
+
+        cleanup_dir(&start_dir);
+        Ok(())
+    }
+
+    #[test]
     fn uncaught_errors_carry_a_trace_of_file_line_and_code() -> Result<(), ShellError> {
         let start_dir = test_root("error-trace");
         fs::create_dir_all(&start_dir).expect("create start dir");

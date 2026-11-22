@@ -215,6 +215,9 @@ pub struct EvalState {
     /// (not as host records): its own last value (`step.previous`) and the
     /// failed stage's value after a go-back (`step.returned.outcome`).
     workflow_previous: Option<RuntimeValue>,
+    /// The error the stage's previous attempt raised (`step.error`), when
+    /// the stage is run again because it had attempts left.
+    workflow_attempt_error: Option<Value>,
     workflow_returned_outcome: Option<RuntimeValue>,
     /// After a run: each stage's last returned value, for `report.outputs`.
     workflow_returned: Vec<(String, RuntimeValue)>,
@@ -1062,6 +1065,7 @@ fn eval_program_with_source_options(
             active_workflow_run: false,
             workflow_values: Vec::new(),
             workflow_previous: None,
+            workflow_attempt_error: None,
             workflow_returned_outcome: None,
             workflow_returned: Vec::new(),
             active_async_depth: 0,
@@ -8100,6 +8104,7 @@ impl Evaluator<'_> {
         self.state.active_workflow_run = false;
         self.state.workflow_values.clear();
         self.state.workflow_previous = None;
+        self.state.workflow_attempt_error = None;
         self.state.workflow_returned_outcome = None;
         let returned = std::mem::take(&mut self.state.workflow_returned);
         result.map(|report| (report, returned))
@@ -8192,6 +8197,7 @@ impl Evaluator<'_> {
             let mut previous = stage_output_nu(&last_returned[stage_index]);
             let returned_value = pending_return_value.take();
             self.state.workflow_previous = last_returned[stage_index].clone();
+            self.state.workflow_attempt_error = None;
             self.state.workflow_returned_outcome = returned_value;
             let input_changed = started_at[stage_index] != 0
                 && stage.inputs().iter().any(|input| {
@@ -8372,6 +8378,28 @@ impl Evaluator<'_> {
                     previous.as_ref(),
                 );
                 let value = match self.invoke_workflow_handler(&stage.action, context) {
+                    // An error with attempts left: the stage runs again, and
+                    // the next attempt sees the error as `step.error` and
+                    // in `step.evidence.summary`, as it sees a failed gate.
+                    Err(error)
+                        if stage.max_attempts != 0
+                            && attempt < stage.max_attempts
+                            && !self.is_control_stop(&error) =>
+                    {
+                        clock += 1;
+                        acted_at[stage_index] = clock;
+                        let at = self.state.error_trace.origin(&error);
+                        self.state.error_trace.clear();
+                        let record = shell_error_record(&error);
+                        evidence = WorkflowEvidence {
+                            satisfied: false,
+                            summary: raised_summary(&record, at.as_deref()),
+                            references: Vec::new(),
+                        };
+                        self.state.workflow_attempt_error = Some(record);
+                        attempt += 1;
+                        continue;
+                    }
                     Err(error)
                         if stage.edges().on_fail.is_some() && !self.is_control_stop(&error) =>
                     {
@@ -8384,10 +8412,32 @@ impl Evaluator<'_> {
                     other => other
                         .map_err(|error| self.stage_error(workflow, stage, "action", error))?,
                 };
+                self.state.workflow_attempt_error = None;
                 let action = if let Some(ty) = stage.output().ty.clone() {
                     // The value is the stage's output: it must have the
-                    // declared type. A wrong one is an error of the body.
+                    // declared type. A wrong one is an error of the body,
+                    // and, like a raise, uses up an attempt.
                     match self.check_stage_output(stage, &ty, value) {
+                        Err(error) if stage.max_attempts != 0 && attempt < stage.max_attempts => {
+                            clock += 1;
+                            acted_at[stage_index] = clock;
+                            let record = shell_error_record(&error);
+                            let summary = match &record {
+                                Value::Record { val, .. } => match val.get("message") {
+                                    Some(Value::String { val, .. }) => bounded_text(val, 1_024),
+                                    _ => raised_summary(&record, None),
+                                },
+                                _ => raised_summary(&record, None),
+                            };
+                            evidence = WorkflowEvidence {
+                                satisfied: false,
+                                summary,
+                                references: Vec::new(),
+                            };
+                            self.state.workflow_attempt_error = Some(record);
+                            attempt += 1;
+                            continue;
+                        }
                         Ok((value, action)) => {
                             last_returned[stage_index] = Some(value);
                             previous = stage_output_nu(&last_returned[stage_index]);
@@ -8940,6 +8990,9 @@ impl Evaluator<'_> {
         let record = host_record("StageContext", context);
         if let Some(previous) = &self.state.workflow_previous {
             put_host_record_field(&record, "previous", previous.clone());
+        }
+        if let Some(error) = &self.state.workflow_attempt_error {
+            put_host_record_field(&record, "error", RuntimeValue::Nu(error.clone()));
         }
         if let Some(outcome) = &self.state.workflow_returned_outcome {
             if let Some(returned) = host_record_field(&record, "returned") {
@@ -19117,6 +19170,10 @@ fn workflow_context_value(
         "previous",
         previous.cloned().unwrap_or_else(|| Value::nothing(span)),
     );
+    // The error the stage's previous attempt raised, when the stage runs
+    // again because it had attempts left; None otherwise
+    // (`stage_context_record` fills it in).
+    record.push("error", Value::nothing(span));
     record.push(
         "evidence",
         evidence
@@ -24002,6 +24059,41 @@ emit(inc(5))
     }
 
     #[test]
+    fn a_runtime_result_type_can_annotate_a_parameter() -> Result<(), ShellError> {
+        // e28 w10 wrote `def classify_failure(t: TestRun)`: the check before
+        // the run knew TestRun, the call at run time did not.
+        let (engine_state, mut stack, root) = test_engine("stone-host-annotation")?;
+        fs::write(root.join("a.txt"), "x").expect("write");
+        let output = crate::stone_frontend::eval_stone_source_with_output_and_session(
+            &engine_state,
+            &mut stack,
+            concat!(
+                "def describe(r: RunResult) -> str:\n    return \"exit \" + str(r.exit_code)\n",
+                "def known(s: FileStat | None) -> bool:\n    return s is not None\n",
+                "out = [describe(run([\"true\"])), known(None), known(stat(\"a.txt\"))]\n",
+                // Hidden from the check before the run behind a list read.
+                "fakes = [{\"exit_code\": 0}, run([\"true\"])]\n",
+                "try:\n    describe(fakes[0])\nexcept TypeError as e:\n    out.append(e.message)\n",
+                "try:\n    known(fakes[1])\nexcept TypeError as e:\n    out.append(e.message)\n",
+                "emit(out)\n",
+            ),
+            PipelineData::empty(),
+            &mut StoneSession::default(),
+        )?;
+        assert_eq!(
+            json::pipeline_to_json_value(output.pipeline, nu_protocol::Span::unknown())?,
+            json_value!([
+                "exit 0",
+                false,
+                true,
+                "describe() argument `r` expected RunResult, got dict",
+                "known() argument `s` expected FileStat | None, got RunResult"
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn records_are_typed_shared_and_checked() -> Result<(), ShellError> {
         let (engine_state, mut stack, root) = test_engine("stone-records")?;
         let write = |name: &str, source: &str| fs::write(root.join(name), source).expect("write");
@@ -27599,6 +27691,73 @@ report = workflow_run(task)
             .err()
             .expect("outside a workflow");
         assert!(format!("{error:?}").contains("read report.outputs.locate"), "{error:?}");
+        let _ = std::fs::remove_dir_all(root);
+        Ok(())
+    }
+
+    #[test]
+    fn an_error_in_a_stage_with_attempts_left_runs_it_again() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("workflow-raise-retries")?;
+        // `locate` raises on its first two attempts; each next attempt sees
+        // the error as step.error and in step.evidence.summary. A wrong
+        // return type uses up an attempt the same way. When the last
+        // attempt raises too, the error ends the program as before.
+        let program = lower_source(
+            r#"class Found(Record):
+    target: str
+
+seen = []
+
+def wrong():
+    return "not a record"
+
+workflow task:
+    stage locate(goal="find", output=Found, max_attempts=4):
+        seen.append([step.attempt, None if step.error is None else step.error.type, step.evidence.summary])
+        if step.attempt == 1:
+            raise ValueError("first")
+        if step.attempt == 2:
+            return wrong()
+        return Found(target="a.py")
+
+report = workflow_run(task)
+emit({"ok": report.ok, "seen": seen, "attempts": report.stages[0].attempts})
+"#,
+        )?;
+        let output =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output.pipeline, Span::unknown())?;
+        assert_eq!(value["ok"], json_value!(true), "{value}");
+        assert_eq!(value["seen"][0][1], json_value!(null), "{value}");
+        assert_eq!(value["seen"][1][1], json_value!("ValueError"), "{value}");
+        assert_eq!(
+            value["seen"][1][2],
+            json_value!("the stage body raised ValueError: first (line 13: raise ValueError(\"first\"))"),
+            "{value}"
+        );
+        assert_eq!(
+            value["seen"][2][2],
+            json_value!("stage `locate` declares output=Found, but the value its body returned does not match: expected Found, got str"),
+            "{value}"
+        );
+        // An attempt that returned clears the error for the next one.
+        assert_eq!(value["seen"].as_array().map(Vec::len), Some(3), "{value}");
+
+        let program = lower_source(
+            r#"workflow task:
+    stage only(goal="g", max_attempts=2):
+        raise ValueError("always")
+        ensure file_nonempty("never.txt")
+
+workflow_run(task)
+"#,
+        )?;
+        let Err(error) =
+            eval_program_with_output(&engine_state, &mut stack, &program, PipelineData::empty())
+        else {
+            panic!("the last attempt's error ends the program");
+        };
+        assert!(format!("{error:?}").contains("stage `only` action raised ValueError: always"), "{error:?}");
         let _ = std::fs::remove_dir_all(root);
         Ok(())
     }

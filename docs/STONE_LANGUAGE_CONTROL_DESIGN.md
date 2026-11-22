@@ -2806,6 +2806,102 @@ was tied to the old message. Tests:
 
 Run data: `scratchpad/e27/`.
 
+**Built after e27 (2026-11-21).** Three changes from reading the e27 drafts
+and deaths.
+
+1. *Every mistake found before the run is reported, not only the first.*
+   Each check now goes on to the next statement after a mistake, and the
+   checks after the name check all run; the error carries the others in
+   `error.more`, in source order, one per statement, at most twelve. A
+   syntax error still comes alone, and forms Stone cannot lower are
+   reported together but before the other checks. Over the failing draft
+   rounds of e19, e26 and e27 (37 rounds), 22 had more than one mistake,
+   and in 11 of the 18 repair rounds after the first the mistake the
+   writer was fixing had already been in the round before's full list:
+   e27 w09 spent its six rounds on mistakes the first full list would
+   have shown together. The `x["field"]`-on-a-record rejection now names
+   its line too (it had none). Test:
+   `every_mistake_found_before_the_run_is_reported_together`. The writer
+   harness should shift the line numbers in `more` as it does the first's.
+2. *A field probe is answered.* `hasattr` was the most common rejection
+   (4 of 10 writers). The probes asked whether a value was there:
+   `hasattr(report.outputs, "verify")`, `hasattr(report.outputs.verify,
+   "final_patch")`, `hasattr(step.returned.outcome, "problems")`,
+   `hasattr(step, "inputs")`. The type check now rejects `hasattr` and
+   `getattr` itself and says, for the value probed, what it holds: a
+   stage's output is None when it never returned (`is not None`) and
+   otherwise the stage's record, with its fields; a go-back outcome is
+   the stage's record or, when it raised, the error's (`isinstance`); the
+   fields of `step`; a known record's fields and whether the probed one is
+   among them. No writer used `isinstance` in e26 or e27. A rejection of
+   unguarded `step.returned.outcome.<field>` reads was considered and not
+   built: 8 such reads in the drafts, and in 247 runs no stage went back
+   because of an error, so the case they miss never came up. Test:
+   `a_field_probe_is_answered_with_what_the_value_holds`.
+3. *An error uses up an attempt.* An error a stage body raises, or a
+   wrong-type return under `output=`, now counts as a failed attempt:
+   with `max_attempts` left the body runs again, and the next attempt
+   sees `step.error` (the error record, None after an attempt that
+   returned) and `step.evidence.summary` naming the line. After the last
+   attempt it goes back under `on_fail=` or ends the program, as before;
+   errors that stop the run (budget) are never retried. Default
+   `max_attempts` is 1, so programs that do not ask for attempts are
+   unchanged. This answers the question left open after the sixth trial
+   (a failed `edit` in `fix` ended the run). Test:
+   `an_error_in_a_stage_with_attempts_left_runs_it_again`.
+
+**Writer rerun with the three changes (e28, done 2026-11-21).** Same writer
+(free Qwen-flash), request, guide, tasks and runner as e27. The language
+page and `help()` were refreshed; the repair request now asks the writer to
+fix every mistake listed, and the harness shifts the line numbers in
+`more` too.
+
+| | e27 | e28 |
+|---|---|---|
+| Drafts admitted in the end | 9/10 | 10/10 |
+| Admitted on the first draft | 4 | 5 |
+| Failing rounds, all writers | 14 | 7 |
+| Most rounds one writer needed | 6 (never admitted) | 4 |
+| Writer tokens | 1.19M | 0.98M |
+| Runs | 117 | 130 |
+| Resolved | 6 (5%) | 5 (4%) |
+| Died | 28 (24%) | 24 (18%) |
+| Workflow's own check passed | 11 runs, 6 resolved | 5 runs, 3 resolved |
+
+Three of the seven failing rounds listed several mistakes (4, 3 and 2);
+two of those writers fixed them all in one repair. The third (w03) needed
+three more rounds: it bound the error in one `except ...: pass` but still
+discarded it, and its next fix moved a stage-body variable out of the
+stage. The other four rounds had a single mistake. With ten writers the
+round count moves between trials anyway (e26, before the change, had 7).
+
+All 24 deaths come from two workflows; the other eight ran 104 runs with
+none.
+
+- w10 (11 runs): a helper annotated `def classify_failure(t: TestRun)`.
+  The before-run check knows `TestRun`, but the run-time annotation check
+  does not, so the call raised every time. The stage had three attempts;
+  the error now used them, and each one hit the same line. A host record
+  name in an annotation is now accepted at run time, matching only a
+  result the runtime returned (test
+  `a_runtime_result_type_can_annotate_a_parameter`).
+- w06 (13 runs): the writer wrapped `model.ask` in a helper that asks for
+  a record with one `json_text: str` field and parses it with
+  `json_loads`, and answered a "`py` is never read" warning by adding a
+  model call "What is the Python version?" that shows `py`. The model
+  answered in prose, the parse failed, and the run died in `setup`. The
+  warning offered only ways to use the value; it now also says to delete
+  the call when nothing needs it, and not to add a step only to read it.
+
+e27 lost 5 runs to model-provider failures in stages that had attempts
+left; e28 lost none. That fits errors now using attempts, but the
+Gateway does not log failed model calls, so it cannot be confirmed from
+the run data. Resolve rate is unchanged within noise: with Qwen as the
+runner, the fixes remain the limit (seventh and eighth trials).
+
+Run data: `scratchpad/e28/` (`candidates.jsonl`, `results.jsonl`,
+`pilot.log`, `rounds.py`).
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

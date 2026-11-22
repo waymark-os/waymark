@@ -28,7 +28,7 @@ use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
 use crate::stone_ast::{
     at_statement, locate_in, AssignTarget, Block, Call, Expr, FormattedStringPart, FunctionDef,
-    Program, Stmt,
+    Mistakes, Program, Stmt,
 };
 use crate::stone_record_access::for_each_child;
 
@@ -181,6 +181,8 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     // Names the program binds at the top level, other than generated ones.
     let mut top_level: HashSet<&str> = HashSet::new();
     assigned_names(&program.statements, &mut top_level);
+    // Every stage's mistake is reported, not only the first.
+    let mut mistakes = Mistakes::default();
     for (offset, statement) in program.statements.located() {
         if let Stmt::FunctionDef(function) = statement {
             if let Some(problem) = bound_problem(function)
@@ -189,7 +191,7 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
                 .or_else(|| stage_body_problem(function))
                 .or_else(|| handler_arity_problem(function, &definitions, &top_level))
             {
-                return Err(located(problem, offset));
+                mistakes.push(located(problem, offset));
             }
         }
     }
@@ -204,27 +206,28 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
             _ => {}
         }
     }
-    let mut problem = None;
+    let mut problems = Vec::new();
     for_each_workflow(&program.statements, &stages, &mut |name, views, functions| {
-        if problem.is_none() {
-            problem = wiring_problem(name, views)
-                .or_else(|| reused_gate_problem(name, views, functions, &definitions))
-                .or_else(|| input_name_problem(name, views, functions, &definitions, &top_level))
-                .or_else(|| step_field_problem(name, views, functions, &definitions))
-                .map(|(stage, message)| (message, functions[stage].to_string()));
+        if let Some(problem) = wiring_problem(name, views)
+            .or_else(|| reused_gate_problem(name, views, functions, &definitions))
+            .or_else(|| input_name_problem(name, views, functions, &definitions, &top_level))
+            .or_else(|| step_field_problem(name, views, functions, &definitions))
+            .map(|(stage, message)| (message, functions[stage].to_string()))
+        {
+            problems.push(problem);
         }
     });
-    let Some((message, function)) = problem else {
-        return Ok(());
-    };
-    // Point at the stage that states the mistake: its `stage` header in a
-    // workflow block, or its `@stage` function.
-    let offset = program
-        .statements
-        .located()
-        .find(|(_, statement)| matches!(statement, Stmt::FunctionDef(def) if def.name == function))
-        .and_then(|(offset, _)| offset);
-    Err(located(message, offset))
+    for (message, function) in problems {
+        // Point at the stage that states the mistake: its `stage` header in
+        // a workflow block, or its `@stage` function.
+        let offset = program
+            .statements
+            .located()
+            .find(|(_, statement)| matches!(statement, Stmt::FunctionDef(def) if def.name == function))
+            .and_then(|(offset, _)| offset);
+        mistakes.push(located(message, offset));
+    }
+    mistakes.finish()
 }
 
 /// Before-run warnings: wiring that runs but may not do what was meant.
@@ -617,7 +620,7 @@ pub(crate) const STAGE_CONTEXT_FIELDS: &[&str] = &[
     "attempt", "max_attempts", "max_actions", "checkpoint_policy", "completed_stages",
     "stage_inputs", "stage_input_specs", "stage_outputs", "returned", "previous", "evidence",
     "findings", "probes", "contracts", "decision_fields", "resolved_decision_fields",
-    "finding_specs", "outcome",
+    "finding_specs", "outcome", "error",
 ];
 
 /// In a `workflow` block, `step` is the stage context, whose fields are

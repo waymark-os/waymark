@@ -36,7 +36,10 @@ use std::collections::{HashMap, HashSet};
 
 use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
-use crate::stone_ast::{AssignTarget, ComprehensionClause, Expr, FormattedStringPart, Program, Stmt, TypeExpr};
+use crate::stone_ast::{
+    at_statement, locate_in, AssignTarget, Block, ComprehensionClause, Expr, FormattedStringPart,
+    Mistakes, Program, Stmt, TypeExpr,
+};
 
 /// Host builtins whose result is one typed record, with the record's name.
 
@@ -150,6 +153,7 @@ pub(crate) fn check_program(program: &Program) -> Result<(), ShellError> {
     collect_records(&program.statements, &mut types.records);
     collect_unions(&program.statements, &mut types);
     check_block(&program.statements, &Env::new(), Env::new(), &types)
+        .map_err(|error| locate_in(error, &program.origin))
 }
 
 fn collect_records(statements: &[Stmt], records: &mut HashSet<String>) {
@@ -197,7 +201,7 @@ fn union_members<'a>(expr: &'a Expr, members: &mut Vec<&'a str>) -> bool {
 
 /// Check one scope: a function body or the top level. `outer` is what the
 /// enclosing scopes know; `params` is what this scope's parameters are.
-fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> Result<(), ShellError> {
+fn check_block(statements: &Block, outer: &Env, params: Env, types: &Types) -> Result<(), ShellError> {
     let mut callbacks = HashMap::new();
     find_callbacks(statements, &mut callbacks);
 
@@ -207,7 +211,8 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
     let mut env = scope_env(statements, outer, &params, &Env::new(), types);
     env = scope_env(statements, outer, &params, &env, types);
 
-    check_statements(statements, &env, types)?;
+    let mut mistakes = Mistakes::default();
+    mistakes.keep(check_statements(statements, &env, types));
 
     for function in nested_functions(statements) {
         let mut function_params = Env::new();
@@ -237,9 +242,9 @@ fn check_block(statements: &[Stmt], outer: &Env, params: Env, types: &Types) -> 
         for param in &function.params {
             inner_outer.remove(&param.name);
         }
-        check_block(&function.body, &inner_outer, function_params, types)?;
+        mistakes.keep(check_block(&function.body, &inner_outer, function_params, types));
     }
-    Ok(())
+    mistakes.finish()
 }
 
 /// What this scope's variables are known to hold. `known` is what an
@@ -440,37 +445,62 @@ fn loop_targets<'a>(targets: &'a [String], iter: &Expr, env: &Env, types: &Types
     }
 }
 
-fn check_statements(statements: &[Stmt], env: &Env, types: &Types) -> Result<(), ShellError> {
-    let mut result = Ok(());
-    walk_scope(statements, &mut |statement| {
-        if result.is_err() {
-            return;
-        }
+fn check_statements(statements: &Block, env: &Env, types: &Types) -> Result<(), ShellError> {
+    // Each statement's mistake is kept, and named by its line; one in a
+    // statement does not hide those in the next.
+    let mut mistakes = Mistakes::default();
+    walk_scope_located(statements, &mut |statement, offset| {
+        let mut result = Ok(());
         if let Stmt::FunctionDef(function) = statement {
             // Defaults are evaluated in this scope; the body is its own.
             for param in &function.params {
                 if let Some(default) = &param.default {
-                    if let Err(error) = check_expr(default, env, types) {
-                        result = Err(error);
-                        return;
+                    if result.is_ok() {
+                        result = check_expr(default, env, types);
                     }
                 }
             }
-            return;
-        }
-        if let Some(target) = statement_target(statement) {
-            if let Err(error) = check_target(target, env, types) {
-                result = Err(error);
-                return;
+        } else {
+            if let Some(target) = statement_target(statement) {
+                result = check_target(target, env, types);
             }
+            for_each_statement_expr(statement, &mut |expr| {
+                if result.is_ok() {
+                    result = check_expr(expr, env, types);
+                }
+            });
         }
-        for_each_statement_expr(statement, &mut |expr| {
-            if result.is_ok() {
-                result = check_expr(expr, env, types);
-            }
-        });
+        mistakes.keep(result.map_err(|error| at_statement(error, offset)));
     });
-    result
+    mistakes.finish()
+}
+
+/// `walk_scope` with each statement's source offset.
+fn walk_scope_located<'a>(statements: &'a Block, visit: &mut dyn FnMut(&'a Stmt, Option<u32>)) {
+    for (offset, statement) in statements.located() {
+        visit(statement, offset);
+        match statement {
+            Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => {
+                walk_scope_located(body, visit)
+            }
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                walk_scope_located(then_branch, visit);
+                walk_scope_located(else_branch, visit);
+            }
+            Stmt::Try { body, handlers } => {
+                walk_scope_located(body, visit);
+                for handler in handlers {
+                    walk_scope_located(&handler.body, visit);
+                }
+            }
+            Stmt::Module(module) => walk_scope_located(&module.body, visit),
+            _ => {}
+        }
+    }
 }
 
 fn statement_target(statement: &Stmt) -> Option<&AssignTarget> {

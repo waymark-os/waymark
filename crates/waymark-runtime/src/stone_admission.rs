@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
 use crate::stone_ast::{
-    at_statement, locate_in, AssignTarget, Block, ComprehensionClause, ExceptHandler, Expr,
+    at_statement, locate_in, Mistakes, AssignTarget, Block, ComprehensionClause, ExceptHandler, Expr,
     FormattedStringPart, Program, Stmt,
 };
 use crate::stone_correction::expected_keywords;
@@ -63,18 +63,25 @@ pub(crate) fn validate_program(
         async_context: false,
     };
 
-    validate_statements(&program.statements, &names)
-        .map_err(|err| locate_in(err, &program.origin))?;
-    crate::stone_record_access::check_program(program)?;
-    crate::stone_typecheck::check_program(program, session_bound_names)?;
-    crate::stone_workflow_check::check_program(program)
+    // Every check runs, and all their mistakes are reported together, one
+    // per statement: a writer corrects them in one round.
+    let mut mistakes = Mistakes::default();
+    mistakes.keep(
+        validate_statements(&program.statements, &names)
+            .map_err(|err| locate_in(err, &program.origin)),
+    );
+    mistakes.keep(crate::stone_record_access::check_program(program));
+    mistakes.keep(crate::stone_typecheck::check_program(program, session_bound_names));
+    mistakes.keep(crate::stone_workflow_check::check_program(program));
+    mistakes.in_source_order().finish()
 }
 
 fn validate_statements(statements: &Block, names: &AdmissionNames) -> Result<(), ShellError> {
+    let mut mistakes = Mistakes::default();
     for (offset, statement) in statements.located() {
-        validate_statement(statement, names).map_err(|err| at_statement(err, offset))?;
+        mistakes.keep(validate_statement(statement, names).map_err(|err| at_statement(err, offset)));
     }
-    Ok(())
+    mistakes.finish()
 }
 
 fn validate_statement(statement: &Stmt, names: &AdmissionNames) -> Result<(), ShellError> {
@@ -542,7 +549,11 @@ fn validate_expr(expr: &Expr, names: &AdmissionNames) -> Result<(), ShellError> 
             }
         }
         Expr::Call(call) => {
-            if !names.callable.contains(&call.name) {
+            // `hasattr` and `getattr` are rejected by the type check, which
+            // can say what the probed value's fields are.
+            if !names.callable.contains(&call.name)
+                && !matches!(call.name.as_str(), "hasattr" | "getattr")
+            {
                 if let Some(instead) = unbound_common_name(&call.name) {
                     return Err(admission_error(format!(
                         "`{}` is not a builtin, and this program does not define it. {instead}",

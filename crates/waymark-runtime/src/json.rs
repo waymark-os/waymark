@@ -302,11 +302,28 @@ fn shell_error_json(err: &ShellError) -> JsonValue {
                 .filter(|inner| {
                     !matches!(inner, ShellError::Generic(generic) if generic.code.to_string() == "stone_host_error_record")
                         && !crate::stone_ast::is_location_marker(inner)
+                        && !crate::stone_ast::is_more_mistakes(inner)
                 })
                 .map(shell_error_json)
                 .collect::<Vec<_>>();
             if !related.is_empty() {
                 map.insert("related".into(), JsonValue::Array(related));
+            }
+            // The other mistakes found before the run, each with its own
+            // detail and line.
+            let more = err
+                .inner
+                .iter()
+                .filter_map(|inner| match inner {
+                    ShellError::Generic(holder) if crate::stone_ast::is_more_mistakes(inner) => {
+                        Some(holder.inner.iter().map(shell_error_json))
+                    }
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>();
+            if !more.is_empty() {
+                map.insert("more".into(), JsonValue::Array(more));
             }
             // An error found before the program ran (syntax, scope, imports,
             // admission) names its statement the way a runtime error's

@@ -29,6 +29,11 @@
 //! 8. **Text read as a dict.** `get(x, "k")`, `x["k"]`, or `x.get(...)`
 //!    where `x` is visibly a str, most often a model answer asked for
 //!    without `output=`.
+//! 9. **A field probe.** `hasattr(x, "f")` or `getattr(x, "f")`: Stone has
+//!    neither, since a value's fields are fixed by its type. The error says
+//!    what `x` holds where the source shows it (a record's fields, a
+//!    stage's output that is None when it never returned, a go-back outcome
+//!    that is a record or an error, the fields of `step`).
 //!
 //! The pass matches names and declared types and infers nothing else. A
 //! value's type is visible only when it is:
@@ -63,7 +68,7 @@ use std::collections::{HashMap, HashSet};
 use nu_protocol::{shell_error::generic::GenericError, ShellError};
 
 use crate::stone_ast::{
-    at_statement, locate_in, AssignTarget, Block, Call, CompareOp, Expr, FunctionDef, ImportKind,
+    at_statement, locate_in, AssignTarget, Block, Call, CompareOp, Expr, FunctionDef, ImportKind, Mistakes,
     LiteralValue, Program, RecordDef, Stmt, StoneType, TypeExpr,
 };
 use crate::stone_errors::{
@@ -737,11 +742,15 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block(&mut self, block: &Block, env: &Env) -> Result<(), ShellError> {
+        // A mistake in one statement does not hide those in the next.
+        let mut mistakes = Mistakes::default();
         for (offset, statement) in block.located() {
-            self.check_statement(statement, env)
-                .map_err(|error| at_statement(error, offset))?;
+            mistakes.keep(
+                self.check_statement(statement, env)
+                    .map_err(|error| at_statement(error, offset)),
+            );
         }
-        Ok(())
+        mistakes.finish()
     }
 
     fn check_statement(&mut self, statement: &Stmt, env: &Env) -> Result<(), ShellError> {
@@ -924,6 +933,13 @@ impl<'a> Checker<'a> {
                     self.check_field(&known, &shown_expr(value), attr)?;
                 }
             }
+            Expr::Call(call)
+                if matches!(call.name.as_str(), "hasattr" | "getattr")
+                    && !self.is_local(&call.name)
+                    && !self.facts.functions.contains_key(call.name.as_str()) =>
+            {
+                return Err(type_error(self.probe_message(call, env)));
+            }
             Expr::Call(call) => {
                 if call.name == "get" && !self.is_local("get") {
                     if let Some(subject) = call.positional.first() {
@@ -1015,6 +1031,129 @@ impl<'a> Checker<'a> {
             }
         });
         result
+    }
+
+    /// Why `hasattr(x, "f")` / `getattr(x, "f")` is not needed, answered
+    /// for this `x` where the source says what it is: a writer probes when
+    /// unsure whether a field exists, and in Stone the type decides that.
+    fn probe_message(&self, call: &Call, env: &Env) -> String {
+        let probe = call.name.as_str();
+        let subject = call.positional.first();
+        let attr = match call.positional.get(1) {
+            Some(Expr::String(attr)) => attr.as_str(),
+            _ => "f",
+        };
+        let shown = subject.map(shown_expr).unwrap_or_else(|| "x".to_string());
+        let opening = if probe == "hasattr" {
+            "Stone has no `hasattr`: a value's fields are fixed by its type, so there is nothing to probe."
+                .to_string()
+        } else {
+            format!(
+                "Stone has no `getattr`: write the field, `{shown}.{attr}`. A value's fields are fixed by its type, so a field cannot be missing."
+            )
+        };
+        let answer = match subject {
+            // `report.outputs.verify`: None, or the stage's output= record.
+            Some(Expr::Attribute { value, attr: stage })
+                if matches!(value.as_ref(), Expr::Attribute { attr: outputs, .. } if outputs == "outputs") =>
+            {
+                let fields = self
+                    .stage_output_record(stage)
+                    .map(|ty| format!(" Otherwise it is a record of type {ty}, and {}", self.field_answer(&shown, &ty, attr)))
+                    .unwrap_or_default();
+                format!(
+                    "`{shown}` is None when stage `{stage}` never returned a value: write `{shown} is not None`.{fields}"
+                )
+            }
+            // `report.outputs`: one field per stage, None when it never returned.
+            Some(Expr::Attribute { attr: outputs, .. }) if outputs == "outputs" => format!(
+                "`{shown}` has a field for every stage of the workflow, whether or not the stage returned a value; a stage that never returned one holds None there. To ask whether `{attr}` returned a value, write `{shown}.{attr} is not None`."
+            ),
+            // `step.returned.outcome`: the record that stage returned, or
+            // the error it raised.
+            Some(Expr::Attribute { attr: outcome, .. }) if outcome == "outcome" => format!(
+                "`{shown}` is the record the stage that sent the workflow back returned (its output= type), or, when that stage raised an error, the error's record (`type`, `message`). Ask which with `isinstance({shown}, R)`, R being that stage's output= type, before reading its fields; the summary next to it says what went wrong in either case."
+            ),
+            Some(Expr::Attribute { value, attr: which })
+                if matches!(value.as_ref(), Expr::Name(name) if name == "step")
+                    && matches!(which.as_str(), "returned" | "previous") =>
+            {
+                format!(
+                    "`{shown}` is None or a value whose fields are fixed: `step.returned` is None unless the workflow came back to this stage, and then always has `outcome`, `summary`, `failed_stage`, `returned_to`, `round`, `max_returns`; `step.previous` is None on the first attempt and otherwise the value this stage returned last. Write `{shown} is not None`."
+                )
+            }
+            Some(Expr::Name(name)) if name == "step" => {
+                let has = crate::stone_workflow_check::STAGE_CONTEXT_FIELDS.contains(&attr);
+                format!(
+                    "`step` is the stage context, and its fields are fixed; those a stage body reads are goal, stage, attempt, max_attempts, previous, returned, stage_outputs. `{attr}` is {}one of its fields. An earlier stage's value is read under that stage's name when this stage lists it in inputs=.{}",
+                    if has { "" } else { "not " },
+                    if matches!(attr, "returned" | "previous") {
+                        format!(" It is None when there is nothing to show: write `step.{attr} is not None`.")
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            Some(subject) => match self.known(subject, env).map(|known| known.kind) {
+                Some(Kind::Record(ty)) => format!("`{shown}` holds a record of type {ty}, and {}", self.field_answer(&shown, &ty, attr)),
+                Some(Kind::Optional(inner)) => match *inner {
+                    Kind::Record(ty) => format!(
+                        "`{shown}` is None or a record of type {ty}: write `{shown} is not None`. A {ty}'s {}",
+                        self.field_answer(&shown, &ty, attr)
+                    ),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            },
+            None => String::new(),
+        };
+        let general = "To ask whether a value is there, write `x is not None`; to ask which record it is, `isinstance(x, R)`; for a dict key that may be missing, `\"k\" in d` or `d.get(\"k\")`.";
+        if answer.is_empty() {
+            format!("{opening} {general}")
+        } else {
+            format!("{opening} {answer}")
+        }
+    }
+
+    /// `its fields are a, b: `x.f` is always there ...`, for record `ty`.
+    fn field_answer(&self, shown: &str, ty: &str, attr: &str) -> String {
+        let fields: Vec<String> = match self.facts.records.get(ty) {
+            Some(record) => record.fields.iter().map(|field| field.name.clone()).collect(),
+            None => host_record_fields(ty)
+                .unwrap_or_default()
+                .iter()
+                .map(|field| field.to_string())
+                .collect(),
+        };
+        if fields.is_empty() {
+            "its fields are fixed by its type.".to_string()
+        } else if fields.iter().any(|field| field == attr) {
+            format!(
+                "its fields are {}: `{shown}.{attr}` is always there. To ask whether it holds a value, write `{shown}.{attr} is not None`.",
+                fields.join(", ")
+            )
+        } else {
+            format!("its fields are {}: it has no `{attr}`.", fields.join(", "))
+        }
+    }
+
+    /// The output= record of stage `stage` of a `workflow` block, from the
+    /// function that stands for its value in later stages.
+    fn stage_output_record(&self, stage: &str) -> Option<String> {
+        let suffix = format!("_output_{stage}");
+        self.facts.functions.iter().find_map(|(name, function)| {
+            if !(name.starts_with("__stone_workflow_") && name.ends_with(suffix.as_str())) {
+                return None;
+            }
+            match self.return_kind(function)? {
+                Kind::Record(ty) => Some(ty),
+                Kind::Optional(inner) => match *inner {
+                    Kind::Record(ty) => Some(ty),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
     }
 
     /// `get(x, ...)`, `x["key"]`, or `x.get(...)` where `x` is known to be
@@ -1651,6 +1790,44 @@ mod tests {
     }
 
     const TYPES: &str = "class Fix(Record):\n    files: list[str]\n    why: str = \"\"\n\nclass Evidence(Record):\n    snippets: list[str]\n    fix: Fix\n\n";
+
+    #[test]
+    fn a_field_probe_is_answered_with_what_the_value_holds() {
+        let workflow = "class Verdict(Record):\n    problems: list[str]\n\nworkflow task:\n    stage verify(goal=\"v\", output=Verdict):\n        return Verdict(problems=[])\n\nreport = workflow_run(task)\n";
+        assert_rejected(&[
+            (
+                &format!("{workflow}ok = hasattr(report.outputs, \"verify\")\n"),
+                "To ask whether `verify` returned a value, write `report.outputs.verify is not None`",
+            ),
+            (
+                &format!("{workflow}ok = hasattr(report.outputs.verify, \"problems\")\n"),
+                "Otherwise it is a record of type Verdict, and its fields are problems: `report.outputs.verify.problems` is always there",
+            ),
+            (
+                &format!("{workflow}x = getattr(report.outputs.verify, \"notes\", [])\n"),
+                "Stone has no `getattr`: write the field, `report.outputs.verify.notes`",
+            ),
+            (
+                &format!("{TYPES}f = Fix(files=[])\nok = hasattr(f, \"reason\")\n"),
+                "`f` holds a record of type Fix, and its fields are files, why: it has no `reason`",
+            ),
+            (
+                "def go(step):\n    return hasattr(step.returned.outcome, \"problems\")\n",
+                "Ask which with `isinstance(step.returned.outcome, R)`",
+            ),
+            (
+                "def go(step):\n    return hasattr(step, \"inputs\")\n",
+                "`inputs` is not one of its fields",
+            ),
+            (
+                "def go(step):\n    return hasattr(step.returned, \"outcome\")\n",
+                "Write `step.returned is not None`",
+            ),
+            ("def go(x):\n    return hasattr(x, \"y\")\n", "to ask which record it is, `isinstance(x, R)`"),
+        ]);
+        // A program's own `hasattr` is its own.
+        assert_accepted(&["def hasattr(x, name):\n    return False\n\nok = hasattr(1, \"y\")\n"]);
+    }
 
     #[test]
     fn a_type_name_used_as_a_value_is_rejected_before_the_run() {

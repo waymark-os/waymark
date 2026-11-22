@@ -238,7 +238,7 @@ fn check_scope(
             )
         } else {
             format!(
-                "`{name}` holds the result of {call}, but nothing reads it: no model call sees it, and no check, print, or return uses it. Show it to the step that judges it (inputs={{\"{name}\": {name}}}), or check it (`if not {name}.ok: ...`)."
+                "`{name}` holds the result of {call}, but nothing reads it: no model call sees it, and no check, print, or return uses it. Show it to the step that judges it (inputs={{\"{name}\": {name}}}), check it (`if not {name}.ok: ...`), or, if nothing needs it, delete the call; do not add a step only to read it."
             )
         });
     }
