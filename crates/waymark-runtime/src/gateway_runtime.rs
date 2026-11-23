@@ -2638,6 +2638,11 @@ pub(crate) fn with_file_client<T>(
                             })
                         })
                         .flatten();
+                    let hint = hint.or_else(|| {
+                        (error_type == "FileNotFoundError")
+                            .then(|| repeated_mount_hint(path, &config.workspace_mount))
+                            .flatten()
+                    });
                     let message = match hint {
                         Some(hint) => format!("{}: {hint} ({err})", path.display()),
                         None => format!("{}: {err}", path.display()),
@@ -2651,6 +2656,26 @@ pub(crate) fn with_file_client<T>(
             }
         })
     })
+}
+
+/// For `/testbed//testbed/x` or `/testbed/testbed/x`: the workspace folder
+/// is in the path twice, usually from joining it onto a path that already
+/// starts with it.
+fn repeated_mount_hint(path: &Path, mount: &str) -> Option<String> {
+    let mount = mount.trim_end_matches('/');
+    let name = mount.trim_start_matches('/');
+    if name.is_empty() {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    let rest = text.strip_prefix(mount)?.trim_start_matches('/');
+    let inner = rest.strip_prefix(name)?;
+    if !inner.starts_with('/') {
+        return None;
+    }
+    Some(format!(
+        "the path has the workspace folder `{mount}` twice; `{mount}{inner}` is probably meant (it was joined onto a path that already starts with `{mount}`)"
+    ))
 }
 
 /// Whether a Gateway error kind says the path itself is absent. The Gateway
@@ -2940,6 +2965,16 @@ mod tests {
         AttemptProgram, BuiltinWorkflow, StoneProgram, SuccessCriterion, TaskConstraint, TaskInput,
         TaskOutput,
     };
+
+    #[test]
+    fn a_path_with_the_workspace_folder_twice_is_named() {
+        for path in ["/testbed//testbed/src/a.py", "/testbed/testbed/src/a.py"] {
+            let hint = repeated_mount_hint(Path::new(path), "/testbed").expect(path);
+            assert!(hint.contains("`/testbed/src/a.py` is probably meant"), "{hint}");
+        }
+        assert!(repeated_mount_hint(Path::new("/testbed/src/a.py"), "/testbed").is_none());
+        assert!(repeated_mount_hint(Path::new("/testbed/testbed_utils.py"), "/testbed").is_none());
+    }
 
     fn rpc_error(message: &str) -> GatewayClientError {
         GatewayClientError::Rpc {

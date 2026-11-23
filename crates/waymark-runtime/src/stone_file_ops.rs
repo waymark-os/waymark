@@ -102,7 +102,16 @@ pub(crate) fn cat_text(path: &Path) -> Result<String, ShellError> {
     read_text(path, usize::MAX)
 }
 
+/// `/dev/null` reads as empty and takes writes, as in Python, also through
+/// the Gateway (where it is outside the workspace).
+fn is_dev_null(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+}
+
 pub(crate) fn read_text(path: &Path, max_bytes: usize) -> Result<String, ShellError> {
+    if is_dev_null(path) {
+        return Ok(String::new());
+    }
     stone_file_adapter().read_text(path, max_bytes)
 }
 
@@ -111,6 +120,9 @@ pub(crate) fn read_text_range(
     offset: u64,
     max_bytes: usize,
 ) -> Result<String, ShellError> {
+    if is_dev_null(path) {
+        return Ok(String::new());
+    }
     stone_file_adapter().read_text_range(path, offset, max_bytes)
 }
 
@@ -120,11 +132,22 @@ pub(crate) fn read_text_lines(
     end_line: Option<usize>,
     max_bytes: usize,
 ) -> Result<String, ShellError> {
+    if is_dev_null(path) {
+        return Ok(String::new());
+    }
     stone_file_adapter().read_text_lines(path, start_line, end_line, max_bytes)
 }
 
 pub(crate) fn write_text(path: &Path, text: &str, append: bool) -> Result<Value, ShellError> {
-    let written = stone_file_adapter().write_text(path, text, append)?;
+    let written = if is_dev_null(path) {
+        StoneFileWrite {
+            path: path.to_path_buf(),
+            bytes: text.len(),
+            append,
+        }
+    } else {
+        stone_file_adapter().write_text(path, text, append)?
+    };
     Ok(file_write_record(written, Span::unknown()))
 }
 

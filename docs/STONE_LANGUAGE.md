@@ -1262,7 +1262,8 @@ says so with `result.effects.enforced == False`.
 - `workflow(name, stage, ...)`, `workflow_run(plan)`: compose and execute
   evidence-gated stages in order, going back or skipping where a stage
   declares `on_fail` or `when`, and return a compact structured report.
-- `read_text(path)`, `write_text(path, text)`: text file I/O.
+- `read_text(path)`, `write_text(path, text)`: text file I/O. `/dev/null`
+  reads as `""` and takes writes, as in Python, also through the Gateway.
 - `exists(path)`: whether a file or directory is there (`True` or
   `False`; a missing path does not raise, unlike `stat(path)`).
 - `read_json(path)`, `write_json(path, value)`: JSON file I/O.

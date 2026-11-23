@@ -949,7 +949,7 @@ for line in open("/app/input.txt"):
     StoneHelpEntry {
         name: "read_file",
         signature: "read_file(path: str, max_bytes: int? = None, offset: int = 0, tail_bytes: int? = None, start_line: int? = None, end_line: int? = None) -> str",
-        use_when: "Use for bounded plain-text reads, byte ranges, file tails, or 1-based line ranges. Alias for read_text.",
+        use_when: "Use for bounded plain-text reads, byte ranges, file tails, or 1-based line ranges. Alias for read_text. `/dev/null` reads as an empty string, as in Python.",
         examples: &[
             r#"text = read_file("/app/report.txt")"#,
             r#"chunk = read_file("/app/report.txt", offset=4, max_bytes=16)"#,
@@ -961,7 +961,7 @@ for line in open("/app/input.txt"):
     StoneHelpEntry {
         name: "write_file",
         signature: "write_file(path: str, text: str, append: bool = False) -> record",
-        use_when: "Use for writing final text outputs. Alias for write_text.",
+        use_when: "Use for writing final text outputs. Alias for write_text. Text written to `/dev/null` is discarded, as in Python.",
         examples: &[r#"write_file("/app/report.txt", "ok\n")"#],
         avoid: &[
             "Do not json_dumps then write_file for JSON outputs; prefer write_json.",

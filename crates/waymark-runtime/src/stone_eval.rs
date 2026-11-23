@@ -26379,6 +26379,19 @@ emit(lines)
     }
 
     #[test]
+    fn dev_null_reads_empty_and_takes_writes() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("dev-null")?;
+        let program = lower_source(
+            "w = write_text(\"/dev/null\", \"abc\")\n[read_text(\"/dev/null\"), w.bytes]\n",
+        )?;
+        let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let json = json::pipeline_to_json_value(output, Span::unknown())?;
+        assert_eq!(json, json_value!(["", 3]));
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
     fn a_path_through_a_file_names_the_file() -> Result<(), ShellError> {
         let (engine_state, mut stack, root) = test_engine("not-a-directory-hint")?;
         fs::create_dir_all(root.join("tests")).expect("create tests dir");
