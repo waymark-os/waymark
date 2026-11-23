@@ -3182,6 +3182,38 @@ used it and none of the other three. e31 adds to the guide's example a
 locate stage that returns the functions to change and a fix stage that
 passes them to `around=`.
 
+**e31 writer trial (2026-11-22).** As e30, plus the two changes above and
+the guide's example: `Located` has `functions: list[str]`, and `fix` cuts
+the file with `excerpt(read_text(...), 6000, around=["def " + name for
+name in locate.functions])`. All 10 drafts passed the check; one got the
+`around=` warning and was revised. The LLM server was restarted during
+the run; the two runs it cut off (a refused connection, a 16-minute model
+timeout) were run again.
+
+| | e30 | e31 |
+|---|---|---|
+| resolved | 18/130 | 12/130 |
+| died | 8 | 33 |
+| drafts passing named functions to `around=` | 0 | 8 |
+| drafts passing only `def`/`class` | 7 | 1 |
+| hand slices in the 10 drafts | 15 | 36 |
+
+The example was taken up: eight drafts ask locate for function names and
+pass them to `around=`. Resolves fell, but 20 of the 33 deaths come from
+two drafts that died the same way on every task. w08 reads `/dev/null`
+for an empty string, which is outside the Gateway workspace (13 runs, all
+of w08). w03 hit a runtime bug, fixed in fced042: a model answer assigned
+inside an `except` block was dropped when the block ended (labeled
+strings were missing from the kinds of value a handler's scope hands
+back), so the variable was unset (NameError, 7 runs) or kept its old
+value; it shows only with real model answers, which carry a source
+label. Four more deaths double the mount (`/testbed//testbed/...`).
+Without w03 and w08, e31 resolves 12 of 104 runs; e30 without its w03 and
+w08 resolves 13 of 104. With ten drafts a trial, per-draft resolves range
+from 0 to 4 of 13, so a change in what the fix step sees is not visible
+through this noise; the runs do not log locate's names, so how much of
+each fix the model saw cannot be checked either.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
