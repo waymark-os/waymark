@@ -3170,6 +3170,18 @@ found on the last attempt, and 1 timed out. Resolves did not move; the
 cuts are now visible to the model, but the code near the fix mostly is
 not.
 
+Built after e30: a `NotADirectoryError` for a path through a file now
+names the file and the path next to it (`` `/testbed/tests/test_a.py` is a
+file, not a directory, so nothing can go under it; to put
+`test_issue_repro.py` next to it, use its directory: ... ``), locally and
+through the Gateway (`not_a_directory_hint`). And a warning before the run
+when `around=` is a list of only `"def"`/`"class"`, given directly or
+anywhere in a program that calls `excerpt(..., around=...)`
+(`stone_excerpt::around_warnings`); it flags the seven e30 drafts that
+used it and none of the other three. e31 adds to the guide's example a
+locate stage that returns the functions to change and a fix stage that
+passes them to `around=`.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

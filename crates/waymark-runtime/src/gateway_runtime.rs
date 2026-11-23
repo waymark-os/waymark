@@ -2625,13 +2625,28 @@ pub(crate) fn with_file_client<T>(
                 _ => None,
             };
             match error_type {
-                Some(error_type) => ShellError::Generic(
-                    GenericError::new_internal(
-                        "Stone gateway file error",
-                        format!("{}: {err}", path.display()),
+                Some(error_type) => {
+                    // A path through a file: say which part is the file.
+                    let hint = (error_type == "NotADirectoryError")
+                        .then(|| {
+                            crate::stone_file_ops::not_a_directory_hint(path, |part| {
+                                workspace_path(config, part).ok().is_some_and(|rel| {
+                                    client.workspace_tx_stat(&config.tx, rel).is_ok_and(|entry| {
+                                        entry_kind(entry.kind) == "file"
+                                    })
+                                })
+                            })
+                        })
+                        .flatten();
+                    let message = match hint {
+                        Some(hint) => format!("{}: {hint} ({err})", path.display()),
+                        None => format!("{}: {err}", path.display()),
+                    };
+                    ShellError::Generic(
+                        GenericError::new_internal("Stone gateway file error", message)
+                            .with_code(crate::stone_errors::typed_error_code(error_type)),
                     )
-                    .with_code(crate::stone_errors::typed_error_code(error_type)),
-                ),
+                }
                 None => stone_error("gateway rpc", err.to_string()),
             }
         })

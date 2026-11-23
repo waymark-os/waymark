@@ -1145,6 +1145,10 @@ fn eval_program_with_source_options(
         .state
         .handler_warnings
         .extend(crate::stone_workflow_check::warnings(&program.statements));
+    evaluator
+        .state
+        .handler_warnings
+        .extend(crate::stone_excerpt::around_warnings(&program.statements));
     let pipeline = match entrypoint {
         Some(entrypoint) if !entrypoint.is_empty() => {
             evaluator.eval_entrypoint_program(program, input, entrypoint)
@@ -26331,6 +26335,31 @@ emit(lines)
         let text = format!("{error:?}");
         assert!(text.contains("file object has no strip()"));
         assert!(text.contains("iterate the file with `for line in f`"));
+
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_through_a_file_names_the_file() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("not-a-directory-hint")?;
+        fs::create_dir_all(root.join("tests")).expect("create tests dir");
+        fs::write(root.join("tests").join("test_a.py"), "x\n").expect("write test file");
+
+        let program = lower_source(
+            r#"try:
+    write_text("tests/test_a.py/test_new.py", "x")
+    result = "written"
+except NotADirectoryError as e:
+    result = e.message
+result
+"#,
+        )?;
+        let value = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?
+            .into_value(Span::unknown())?;
+        let text = value.coerce_string()?;
+        assert!(text.contains("tests/test_a.py` is a file, not a directory"), "{text}");
+        assert!(text.contains("tests/test_new.py`"), "{text}");
 
         cleanup_dir(&root);
         Ok(())

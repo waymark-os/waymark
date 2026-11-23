@@ -1326,6 +1326,17 @@ fn optional_i64_value(value: Option<i64>, span: Span) -> Value {
 }
 
 pub(crate) fn io_stone_error(kind: &str, err: std::io::Error, path: &Path) -> ShellError {
+    if err.kind() == ErrorKind::NotADirectory {
+        if let Some(hint) = not_a_directory_hint(path, |part| std::fs::metadata(part).is_ok_and(|meta| meta.is_file())) {
+            return ShellError::Generic(
+                GenericError::new_internal(
+                    format!("Stone {kind} I/O error: not a directory"),
+                    format!("{}: {hint} ({err})", path.display()),
+                )
+                .with_code("io_error"),
+            );
+        }
+    }
     let path = path.to_path_buf();
     ShellError::Io(
         nu_protocol::shell_error::io::IoError::new_internal_with_path(
@@ -1358,6 +1369,20 @@ pub(crate) fn io_read_stone_error(kind: &str, err: std::io::Error, path: &Path) 
         )
         .with_code("io_error"),
     )
+}
+
+/// For a path that runs through a file (`tests/test_a.py/new.py`): which
+/// part is the file, and what to write instead. `is_file` checks one part.
+pub(crate) fn not_a_directory_hint(path: &Path, mut is_file: impl FnMut(&Path) -> bool) -> Option<String> {
+    let file = path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev().find(|part| {
+        !part.as_os_str().is_empty() && *part != Path::new("/") && is_file(part)
+    })?;
+    let parent = file.parent().map(|dir| dir.display().to_string()).unwrap_or_default();
+    let rest = path.strip_prefix(file).map(|rest| rest.display().to_string()).unwrap_or_default();
+    Some(format!(
+        "`{}` is a file, not a directory, so nothing can go under it; to put `{rest}` next to it, use its directory: `{parent}/{rest}`",
+        file.display()
+    ))
 }
 
 fn nearby_read_path_suggestions(path: &Path, limit: usize) -> Vec<String> {

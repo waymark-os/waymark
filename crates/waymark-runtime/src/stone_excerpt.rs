@@ -4,6 +4,9 @@
 //! model however the text reaches it (a prompt built with `+`, an f-string,
 //! or `inputs=`), and `model.last.cuts` finds them again in what was sent.
 
+use crate::stone_ast::{Expr, Stmt};
+use crate::stone_record_access::for_each_child;
+
 /// Where a text is kept when nothing else is said.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Keep {
@@ -268,6 +271,99 @@ fn contains_word(line: &str, needle: &str) -> bool {
     })
 }
 
+/// Before-run warning: `around=` given only definition keywords
+/// (`["def ", "class "]`) matches every definition, so the space is spread
+/// over the first lines of each instead of kept near the code wanted. Such a
+/// list counts when it is `around=` itself, or anywhere in a program that
+/// calls `excerpt(..., around=...)` (passed through a helper function).
+pub(crate) fn around_warnings(statements: &[Stmt]) -> Vec<String> {
+    let mut lists = Vec::new();
+    let mut uses_around = false;
+    visit_statements(statements, &mut |expr| {
+        if let Expr::Call(call) = expr {
+            if call.name == "excerpt" && call.named.iter().any(|(name, _)| name == "around") {
+                uses_around = true;
+            }
+        }
+        if let Some(text) = keyword_only_list(expr) {
+            lists.push(text);
+        }
+    });
+    if !uses_around {
+        return Vec::new();
+    }
+    lists.sort();
+    lists.dedup();
+    lists
+        .into_iter()
+        .map(|text| {
+            format!(
+                "excerpt(..., around={text}) matches every definition in the text, so the space is spread over the first lines of each and the code you need is likely cut. Name the functions or classes to keep (`around=[\"def _cstack\"]`), for example ones an earlier step found, or pass line numbers from search() hits"
+            )
+        })
+        .collect()
+}
+
+/// `["def ", "class "]` and the like, shown as written.
+fn keyword_only_list(expr: &Expr) -> Option<String> {
+    let Expr::List(values) = expr else {
+        return None;
+    };
+    let mut shown = Vec::new();
+    for value in values {
+        let Expr::String(text) = value else {
+            return None;
+        };
+        if !matches!(text.trim(), "def" | "class" | "async def") {
+            return None;
+        }
+        shown.push(format!("{text:?}"));
+    }
+    (!shown.is_empty()).then(|| format!("[{}]", shown.join(", ")))
+}
+
+fn visit_statements<'a>(statements: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr)) {
+    fn visit_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+        visit(expr);
+        for_each_child(expr, &mut |child, _| visit_expr(child, visit));
+    }
+    for statement in statements {
+        match statement {
+            Stmt::Assign { value, .. } | Stmt::AugAssign { value, .. } => visit_expr(value, visit),
+            Stmt::For { iter, body, .. } => {
+                visit_expr(iter, visit);
+                visit_statements(body, visit);
+            }
+            Stmt::While { condition, body, .. } => {
+                visit_expr(condition, visit);
+                visit_statements(body, visit);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                visit_expr(condition, visit);
+                visit_statements(then_branch, visit);
+                visit_statements(else_branch, visit);
+            }
+            Stmt::With { context, body, .. } => {
+                visit_expr(context, visit);
+                visit_statements(body, visit);
+            }
+            Stmt::Try { body, handlers } => {
+                visit_statements(body, visit);
+                for handler in handlers {
+                    visit_statements(&handler.body, visit);
+                }
+            }
+            Stmt::FunctionDef(function) => visit_statements(&function.body, visit),
+            Stmt::Raise(Some(value)) | Stmt::Return(Some(value)) | Stmt::Expr(value) => visit_expr(value, visit),
+            _ => {}
+        }
+    }
+}
+
 /// Character cut for text whose lines are too long to keep whole: the
 /// region around the first matched line, else by `keep`.
 fn char_excerpt(text: &str, total: usize, budget: usize, keep: Keep, matched: &[usize], lines: &[&str]) -> String {
@@ -432,5 +528,23 @@ mod tests {
         assert!(!cut.contains("def run_all"), "{cut}");
         assert!(contains_word("x = foo.bar(1)", "bar("));
         assert!(!contains_word("rebar(1)", "bar("));
+    }
+
+    #[test]
+    fn warns_when_around_names_only_definition_keywords() {
+        let warnings_for = |source: &str| {
+            let program = crate::stone_ast::lower_source(source).expect("program parses");
+            around_warnings(&program.statements)
+        };
+        let direct = warnings_for("def show(src):\n    return excerpt(src, 6000, around=[\"def \", \"class \"])\n");
+        assert_eq!(direct.len(), 1, "{direct:?}");
+        assert!(direct[0].contains("matches every definition"), "{direct:?}");
+        // Passed through a helper function to around=.
+        let helper = warnings_for(
+            "def read_src(p, names):\n    return excerpt(read_text(p), 6000, around=names)\nx = read_src(\"a.py\", [\"def\", \"class\"])\n",
+        );
+        assert_eq!(helper.len(), 1, "{helper:?}");
+        assert!(warnings_for("x = excerpt(\"t\", 600, around=[\"def _cstack\", \"class \"])\n").is_empty());
+        assert!(warnings_for("kinds = [\"def\", \"class\"]\n").is_empty(), "no excerpt with around=");
     }
 }

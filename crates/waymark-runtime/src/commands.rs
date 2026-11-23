@@ -830,6 +830,7 @@ emit("def target():" in part)"#,
         avoid: &[
             "Do not slice text for a model with text[:N] or text[-N:]: the model cannot tell that anything is missing. Use excerpt().",
             "Do not keep the start of a source file when the code you need is further down: name it in around=.",
+            "Do not pass around=[\"def \", \"class \"]: it matches every definition, so the space is spread over the first lines of each. Name the functions or classes you need, or pass line numbers from search() hits.",
         ],
         aliases: &[],
     },

@@ -873,7 +873,7 @@ Builtin error types, with their parents:
 | `Exception` | none | every catchable error |
 | `ToolError` | `Exception` | failures from outside the program: commands (`must_run`), Gateway and model calls, files |
 | `OSError` | `ToolError` | file and I/O failures |
-| `FileNotFoundError`, `FileExistsError`, `PermissionError`, `IsADirectoryError`, `NotADirectoryError`, `TimeoutError` | `OSError` | the matching I/O failure; `TimeoutError` also for Gateway and model timeouts |
+| `FileNotFoundError`, `FileExistsError`, `PermissionError`, `IsADirectoryError`, `NotADirectoryError`, `TimeoutError` | `OSError` | the matching I/O failure; `TimeoutError` also for Gateway and model timeouts; a `NotADirectoryError` for a path through a file (`tests/test_a.py/new.py`) names the file and the path next to it |
 | `ExpectationFailed` | `ToolError` | an `expect=` check that was not met, `must_run`, or an `edit` whose old text did not match as required (host only) |
 | `UndeclaredEffect` | `ToolError` | a call that attempted an effect it did not declare (host only; nothing raises it yet) |
 | `ModelOutputError` | `ToolError` | `model.ask(..., output=T)` got no answer of type `T` within its retries (host only) |
@@ -1339,7 +1339,9 @@ says so with `result.effects.enforced == False`.
   words (`"def run"` does not match `def run_all`). The lines around each
   place (`lines=` on each side) are kept first, then those regions widen,
   three lines down for each line up, while there is room, and only then
-  the start of the text; a first line says when nothing matched. Text that fits comes back unchanged, and the result
+  the start of the text; a first line says when nothing matched. A list
+  of only `"def"`/`"class"` matches every definition and gets a warning
+  before the program runs: name the functions or classes you need. Text that fits comes back unchanged, and the result
   keeps the text's source labels. `model.last.cuts` lists the gaps in
   what the last `model.ask` sent, as `{input, left_out_chars, lines}`
   (`input` is the named input the gap was in, or `"prompt"`).
