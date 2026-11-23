@@ -666,6 +666,7 @@ Stone_CALL_ARG_ORDER: dict[str, tuple[str, ...]] = {
     "attempt_start": ("attempt", "wait", "timeout_ms"),
     "attempt_wait": ("attempt", "timeout_ms"),
     "attempt_join": ("attempt", "timeout_ms"),
+    "attempt_retain_failure": ("scope", "outcome"),
     "attempt_wait_any": ("children", "timeout_ms"),
     "attempt_wait_all": ("children", "timeout_ms"),
     "attempt_terminate": ("attempt",),

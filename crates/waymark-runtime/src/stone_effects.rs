@@ -365,6 +365,10 @@ mod tests {
                 .unwrap_or_default()
         ));
         fs::create_dir_all(root.join("keep")).expect("mkdir");
+        // Its own `.git` makes the root the project root, so a `.git` that
+        // appears in the temp directory meanwhile cannot widen the scan to
+        // other processes' files there.
+        fs::create_dir_all(root.join(".git")).expect("mkdir .git");
         fs::write(root.join("old.txt"), "x").expect("write");
         fs::write(root.join("keep/gone.txt"), "x").expect("write");
         std::thread::sleep(CLOCK_MARGIN * 3);

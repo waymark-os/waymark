@@ -34937,7 +34937,9 @@ emit({
             include_str!("../../../.stone/helpers/build.stone"),
         );
         let program = lower_source(
-            r#"result = run(["sh", "-c", "printf building; sleep 1"], timeout_ms=100)
+            // The limit leaves the shell time to print under load; the
+            // sleep outlasts it, so the run still times out.
+            r#"result = run(["sh", "-c", "printf building; sleep 10"], timeout_ms=1000)
 emit({
     "ok": result.ok,
     "kind": result.kind,
