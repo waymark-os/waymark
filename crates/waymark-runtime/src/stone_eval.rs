@@ -10276,6 +10276,57 @@ impl Evaluator<'_> {
             return Ok(stone_provenance::text_value(content, label));
         };
 
+        if matches!(ty, TypeSpec::Str) {
+            // The answer is the reply text itself, asked for without JSON
+            // mode; only validate= can send it back.
+            let insertion = message_values
+                .iter()
+                .take_while(|message| message.get("role").and_then(JsonValue::as_str) == Some("system"))
+                .count();
+            message_values.insert(
+                insertion,
+                json!({"role": "system", "content": stone_model::TEXT_INSTRUCTION}),
+            );
+            let info = model_ask_info(&model, &request, input_info);
+            let model_name = request_model_name(&request);
+            let mut issues = Vec::new();
+            let mut content = String::new();
+            let mut transition_ids = Vec::new();
+            for attempt in 0..=retries {
+                let response = self.execute_model_request(request.clone(), &hooks, &model.meter)?;
+                transition_ids.push(model_response_transition_id(&response));
+                content = model_response_content(&response)?;
+                let label = self.model_answer_label(&model_name, &transition_ids);
+                let answer = stone_provenance::text_value(stone_model::text_answer(&content), label);
+                let problems = match &validate {
+                    Some(handler) => self.run_validate(handler, answer.clone())?,
+                    None => Vec::new(),
+                };
+                if problems.is_empty() {
+                    model.record_last(transition_ids, &content, true, &info);
+                    return Ok(answer);
+                }
+                issues = problems
+                    .into_iter()
+                    .map(|problem| json!({"path": "$", "message": problem, "check": "validate"}))
+                    .collect();
+                if attempt == retries {
+                    break;
+                }
+                let messages = request
+                    .get_mut("messages")
+                    .and_then(JsonValue::as_array_mut)
+                    .expect("model request builder always supplies messages");
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": echoed_reply(&content, stone_model::MAX_REPAIR_CONTENT_CHARS),
+                }));
+                messages.push(json!({"role": "user", "content": stone_model::text_validate_message(&issues)}));
+            }
+            model.record_last(transition_ids, &content, false, &info);
+            return Err(host_error(model_output_error(&ty, retries + 1, &issues, &content)));
+        }
+
         let wrapped = stone_records::is_wrapped_output(&ty);
         let instruction = match type_format {
             stone_model::TypeFormat::JsonSchema => {
@@ -25154,6 +25205,88 @@ emit(inc(5))
         // command files= wrote is still tracked.
         assert_eq!(rests("i"), entry(&code_transition, json_value!([format!("file {check_path}")])), "i");
         drop(root);
+        Ok(())
+    }
+
+    #[test]
+    fn model_ask_for_str_takes_the_reply_text_without_json() -> Result<(), ShellError> {
+        let (engine_state, mut stack, _root) = test_engine("stone-model-ask-str")?;
+        let test_model = std::rc::Rc::new(std::cell::RefCell::new(
+            super::stone_model::TestModel::default(),
+        ));
+        let mut session = StoneSession {
+            test_model: Some(test_model.clone()),
+            ..StoneSession::default()
+        };
+        let mut run = |source: &str, replies: &[&str]| {
+            {
+                let mut model = test_model.borrow_mut();
+                model.replies = replies.iter().map(|reply| reply.to_string()).collect();
+                model.requests.clear();
+            }
+            let result = crate::stone_frontend::eval_stone_source_with_output_and_session(
+                &engine_state,
+                &mut stack,
+                source,
+                PipelineData::empty(),
+                &mut session,
+            )
+            .and_then(|output| {
+                json::pipeline_to_json_value(output.pipeline, nu_protocol::Span::unknown())
+            });
+            let requests = std::mem::take(&mut test_model.borrow_mut().requests);
+            (result, requests)
+        };
+
+        // The reply is the answer: quotes and newlines need no escaping, no
+        // JSON mode is asked for, and the instruction says so.
+        let file = "def test_a():\n    assert f(\"x\") == 1\n";
+        let (value, requests) = run(
+            "src = model.ask(\"write the test\", output=str, system=\"You write tests.\")\nemit([src, model.last.ok])\n",
+            &[file],
+        );
+        assert_eq!(value?, json_value!([file, true]));
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].get("response_format").is_none());
+        let messages = requests[0]["messages"].as_array().expect("messages");
+        assert_eq!(messages[0]["content"], json_value!("You write tests."));
+        assert_eq!(
+            messages[1]["content"],
+            json_value!(super::stone_model::TEXT_INSTRUCTION)
+        );
+
+        // One fence around the whole reply is removed; one inside is kept.
+        let (value, _) = run(
+            "emit(model.ask(\"write it\", output=str))\n",
+            &["```python\nx = 1\n```"],
+        );
+        assert_eq!(value?, json_value!("x = 1\n"));
+        let (value, _) = run(
+            "emit(model.ask(\"explain\", output=str))\n",
+            &["Run:\n```\nx = 1\n```\nthen check."],
+        );
+        assert_eq!(value?, json_value!("Run:\n```\nx = 1\n```\nthen check."));
+
+        // validate= sends a rejected text back, asking for corrected text.
+        let (value, requests) = run(
+            "def has_test(src):\n    return [] if \"def test_\" in src else [\"name the test function test_...\"]\nemit(model.ask(\"write the test\", output=str, validate=has_test))\n",
+            &["def check():\n    pass\n", "def test_a():\n    pass\n"],
+        );
+        assert_eq!(value?, json_value!("def test_a():\n    pass\n"));
+        assert_eq!(requests.len(), 2);
+        let repair = requests[1]["messages"].as_array().expect("messages").last().expect("repair")["content"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(repair.contains("name the test function test_..."), "{repair}");
+        assert!(repair.ends_with("return only the corrected text."), "{repair}");
+
+        // An answer validate= never accepts is a ModelOutputError.
+        let (value, _) = run(
+            "def never(src):\n    return [\"no\"]\ntry:\n    model.ask(\"x\", output=str, validate=never, retries=1)\n    emit(\"accepted\")\nexcept ModelOutputError as error:\n    emit([error.attempts, error.expected])\n",
+            &["a", "b"],
+        );
+        assert_eq!(value?, json_value!([2, "str"]));
         Ok(())
     }
 

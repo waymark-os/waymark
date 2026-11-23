@@ -156,6 +156,40 @@ pub(super) fn output_instruction(schema: &JsonValue, wrapped: bool) -> String {
     format!("{shape}. Do not add prose or Markdown.\nJSON Schema: {schema}")
 }
 
+/// The system message for `output=str`. The answer is the reply text, not
+/// a JSON string: a whole file or patch inside JSON needs every quote and
+/// newline escaped, which weaker models get wrong.
+pub(super) const TEXT_INSTRUCTION: &str =
+    "Answer with the text itself: no JSON around it and no Markdown code fence around the whole answer.";
+
+/// The reply text of an `output=str` answer. One Markdown code fence
+/// around the whole reply is removed, since models add one out of habit;
+/// any other reply is returned as it is.
+pub(super) fn text_answer(content: &str) -> String {
+    let trimmed = content.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some((_, body)) = rest.split_once('\n') {
+            if let Some(inner) = body.strip_suffix("```") {
+                if !inner.contains("```") {
+                    return inner.to_string();
+                }
+            }
+        }
+    }
+    content.to_string()
+}
+
+/// The repair request after `validate=` rejected an `output=str` answer.
+pub(super) fn text_validate_message(issues: &[JsonValue]) -> String {
+    let mut message = String::from("The program checked your answer and found problems:\n");
+    for issue in issues {
+        let text = issue.get("message").and_then(JsonValue::as_str).unwrap_or("");
+        message.push_str(&format!("- {text}\n"));
+    }
+    message.push_str("Fix them and return only the corrected text.");
+    message
+}
+
 /// The user turn that asks for a corrected answer.
 pub(super) fn repair_message(issues: &[JsonValue], format: TypeFormat) -> String {
     let mut message = format!(

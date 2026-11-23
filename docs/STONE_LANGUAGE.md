@@ -1522,9 +1522,13 @@ says so with `result.effects.enforced == False`.
   records, a union of records is chosen by its `Literal` field (such as
   `kind: Literal["read"]`) or else by the first member that matches. A type
   whose values are not all objects is wrapped as `{"value": ...}` for the
-  model, and the inner value is returned. A wrong answer is sent back with
-  each problem and its path (`$.steps[1]: expected string, got 3`), up to
-  `retries` times (at most 4); every attempt is an ordinary traced model call
+  model, and the inner value is returned, except `str`: `output=str` asks
+  for the reply text itself, without JSON mode or a `{"value": ...}`
+  wrapper (a system message says so), and removes one Markdown code fence
+  around the whole reply. A file, test, or patch inside a JSON string needs
+  every quote and newline escaped, and depends on the provider's JSON mode
+  for a long string. A wrong answer is sent back with each problem and its
+  path (`$.steps[1]: expected string, got 3`), up to `retries` times (at most 4); every attempt is an ordinary traced model call
   that hooks see. `validate=f` adds the program's own check of a well-typed
   answer: `f(answer)` returns a list of problem strings, empty (or `None`)
   when the answer is acceptable. Problems go back to the model as "The
