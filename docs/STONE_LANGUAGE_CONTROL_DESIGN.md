@@ -3214,6 +3214,54 @@ from 0 to 4 of 13, so a change in what the fix step sees is not visible
 through this noise; the runs do not log locate's names, so how much of
 each fix the model saw cannot be checked either.
 
+Built after e31: `read_text("/dev/null")` returns `""` and writes to it
+are dropped, locally and through the Gateway; a file-not-found error for a
+path with the workspace folder twice names the path probably meant
+(6f21452).
+
+**e32: drafts held fixed, only the names change (2026-11-22).** To get
+past writer noise, e30's ten finished drafts were run twice on the 13
+tasks, side by side, one run at a time each. A runs them as they are. B
+changes only `around=` at the 15 places where a draft cuts a source file
+for the model: one extra free-Qwen call per file (cached for the run)
+asks which 1 to 3 functions or classes need to change, given the issue
+and the file's outline, and their names replace the draft's `around=`;
+if the call fails, the draft's own `around=` stays. w10's fix step, which
+sends the whole file, is unchanged. Both versions log every cut (file,
+names, budget), so the fix lines inside each cut were recounted offline
+with `excerpt` against the reference patch.
+
+| | A (as written) | B (picked names) |
+|---|---|---|
+| resolved | 11/130 | 20/130 |
+| died | 17 | 16 |
+| runs that cut a file the reference fix changes | 80 | 79 |
+| fix lines inside the cut, runs cutting it in both | 130 of 512 | 178 of 512 |
+| of those 71 runs, all fix lines inside the cut | 22 | 31 |
+
+Paired by draft and task, 11 runs resolve only in B and 2 only in A
+(two-sided sign test p ≈ 0.02). Most B-only resolves are runs where A's
+cut left out the fix line and B's held it: four drafts on django-16485
+(`floatformat`), w06 on astropy-12907 (`_cstack`), w04 on xarray-2905
+(`as_compatible_data`). Qwen's pick named a function the reference fix
+changes in 10 of 13 task files; it missed on django-11087 (picked
+`Collector`, the fix is in `collect` and two helpers), matplotlib-23299
+(`get_backend`/`use` against `rc_context`) and matplotlib-26291 (the
+class rather than its `draw`). Picked names are sometimes worse than
+the drafts' cuts: on the large sympy-12489 file, whose fix touches 24
+functions, they gave a 9-line view where some drafts saw up to 19, and
+w07 on scikit-learn-14087 lost all three fix lines.
+
+Both versions resolve fewer than e30 did with the same drafts (18). 22
+runs (10 in A, 12 in B, mostly the same draft and task in both) died
+because the server's structured answer was not valid JSON four times in
+a row, mostly an unterminated string a few characters in; this did not
+happen in e30 and points at the server after its restart, so it hits
+both versions alike. Asking the model which functions matter and cutting
+around them is worth a language-level answer: the drafts did not do it
+on their own (e30), or did it through a hand-written locate (e31) whose
+names were not logged.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
