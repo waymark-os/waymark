@@ -859,6 +859,7 @@ impl EvalState {
             if matches!(
                 value,
                 RuntimeValue::Nu(_)
+                    | RuntimeValue::Str(_)
                     | RuntimeValue::List(_)
                     | RuntimeValue::Dict(_)
                     | RuntimeValue::Record(_)
@@ -24790,6 +24791,43 @@ emit(inc(5))
         assert_eq!(codes, ["task_failure_detail", "stone_warnings"], "{codes:?}");
         let ShellError::Generic(warnings) = &error.inner[1] else { unreachable!() };
         assert!(warnings.msg.contains("`r` holds the result of run(...)"), "{warnings:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_model_answer_assigned_in_an_except_block_is_kept() -> Result<(), ShellError> {
+        // A model answer carries a provenance label; the except block used
+        // to drop labeled strings when it ended, so `hint` was unset after
+        // it (seen in e31: NameError on a variable every path assigns).
+        let (engine_state, mut stack, _root) = test_engine("stone-except-labeled")?;
+        let test_model = std::rc::Rc::new(std::cell::RefCell::new(
+            super::stone_model::TestModel::default(),
+        ));
+        test_model.borrow_mut().replies = vec!["not json".to_string()].into();
+        let mut session = StoneSession {
+            test_model: Some(test_model.clone()),
+            ..StoneSession::default()
+        };
+        let source = concat!(
+            "ans = model.ask(\"give json\")\n",
+            "def parse():\n",
+            "    hint = \"start\"\n",
+            "    try:\n",
+            "        data = json_loads(ans)\n",
+            "    except ValueError as e:\n",
+            "        hint = ans\n",
+            "    return hint\n",
+            "emit([parse(), len(provenance(parse())) > 0])\n",
+        );
+        let output = crate::stone_frontend::eval_stone_source_with_output_and_session(
+            &engine_state,
+            &mut stack,
+            source,
+            PipelineData::empty(),
+            &mut session,
+        )?;
+        let value = json::pipeline_to_json_value(output.pipeline, nu_protocol::Span::unknown())?;
+        assert_eq!(value, json_value!(["not json", true]));
         Ok(())
     }
 
