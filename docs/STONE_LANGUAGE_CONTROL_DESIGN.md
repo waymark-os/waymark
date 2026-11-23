@@ -3138,6 +3138,38 @@ fix lines at 6,000 characters and 33 to 48 at 3,000. A string in
 had landed near the fix by chance) and made which lines are kept easier
 to predict. Script: `scratchpad/m/measure.py` (this session).
 
+**e30 writer trial (2026-11-22).** Free Qwen-flash writers, as e29, with
+the guide's error-handling lines (`step.error`, errors use attempts), the
+current language page and help (`excerpt`, `bool`, `chr`, `ord`), and one
+sentence in the task text: cut long text for the model with `excerpt()`,
+not `text[:N]`, and name the functions or classes you are after in
+`around=`. The guide's own example uses `excerpt(t.output, 800,
+keep='end')`. All 10 drafts passed the pre-run check (1 to 5 rounds). The
+run was stopped once by the machine running low on memory and resumed;
+the two runs it cut off were run again.
+
+| | e29 | e30 |
+|---|---|---|
+| resolved | 17/130 | 18/130 |
+| died or timed out | 16 | 8 |
+| workflow's own check passed (resolved) | 11 (10) | 17 (13) |
+| hand slices (`text[:N]`, `[-N:]`) in the 10 drafts | 81 | 15 |
+| drafts that call `excerpt` | 0 | 10 |
+| drafts whose fix step shows the model source | 8 | 9 |
+
+Every draft took up `excerpt`, but no draft named a function: the seven
+that pass `around=` all pass `["def ", "class "]` (one `["def",
+"class"]`), which matches every definition and spreads the space over the
+first lines of each. On the 13 reference fixes that view shows 38 of 107
+fix lines at 6,000 characters, against 30 for a start cut and 58 with the
+names Qwen picks; none of the drafts' locate stages returns function
+names to pass. Of the 8 runs that died, 5 raised `NotADirectoryError`
+from writing the new test to `<an existing test file>/test_issue_repro.py`
+(a test file taken for its directory), 2 an `edit` whose old text was not
+found on the last attempt, and 1 timed out. Resolves did not move; the
+cuts are now visible to the model, but the code near the fix mostly is
+not.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
