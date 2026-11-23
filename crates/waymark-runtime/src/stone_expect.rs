@@ -402,6 +402,7 @@ pub(super) fn edit_expectation_failed(
     matched: usize,
     match_lines: &[usize],
     first_line_hits: &[usize],
+    closest: Option<&crate::stone_file_ops::ClosestLines>,
     replace_all: bool,
 ) -> Value {
     let span = Span::unknown();
@@ -422,6 +423,20 @@ pub(super) fn edit_expectation_failed(
             lines.push(format!(
                 "the first line of the old text appears at line {}, so a later line or the whitespace differs; read those lines and copy them exactly",
                 join_numbers(first_line_hits)
+            ));
+        }
+        if let Some(closest) = closest {
+            lines.push(format!(
+                "the closest text in the file is line{} {}, where {} of the old text's {} lines appear when spaces are ignored; copy from it exactly:\n{}",
+                if closest.start_line == closest.end_line { "" } else { "s" },
+                if closest.start_line == closest.end_line {
+                    closest.start_line.to_string()
+                } else {
+                    format!("{}-{}", closest.start_line, closest.end_line)
+                },
+                closest.matching_lines,
+                closest.old_lines,
+                closest.text
             ));
         }
     } else {
@@ -457,6 +472,15 @@ pub(super) fn edit_expectation_failed(
         ),
     );
     result.push("changed", Value::bool(false, span));
+    if let Some(closest) = closest {
+        let mut block = Record::with_capacity(5);
+        block.push("start_line", Value::int(closest.start_line as i64, span));
+        block.push("end_line", Value::int(closest.end_line as i64, span));
+        block.push("matching_lines", Value::int(closest.matching_lines as i64, span));
+        block.push("old_lines", Value::int(closest.old_lines as i64, span));
+        block.push("text", Value::string(closest.text.clone(), span));
+        result.push("closest", Value::record(block, span));
+    }
     expectation_failed_record(
         "edit",
         format!(

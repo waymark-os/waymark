@@ -1185,7 +1185,12 @@ except ExpectationFailed as error:
 `expect=Expect(occurrences=N)` requires exactly N matches and replaces them
 all. Otherwise the file is unchanged and `ExpectationFailed` reports the
 match count and the matching lines, or, when the old text is not found, the
-lines where its first line appears.
+lines where its first line appears and the file's closest block: the lines,
+as long as the old text, where the most of its lines appear when spaces are
+ignored, shown in the message to copy from and kept as `error.result.closest`
+(`{start_line, end_line, matching_lines, old_lines, text}`). It is given
+only when at least half of the old text's lines appear there, so text a
+model made up, and never saw, gets none.
 
 **Observed effects.** Every finished `run`, `run_complete`, and `must_run`
 result has `result.effects.observed`: the files under the project root (the
@@ -1266,6 +1271,11 @@ says so with `result.effects.enforced == False`.
   reads as `""` and takes writes, as in Python, also through the Gateway.
 - `exists(path)`: whether a file or directory is there (`True` or
   `False`; a missing path does not raise, unlike `stat(path)`).
+- `is_dir(path)`, `is_file(path)`: whether the path is a directory or a
+  regular file, following symlinks, as `os.path.isdir`/`isfile` do; a
+  missing path or a path through a file is `False`. Use `is_dir` before
+  putting a file under a folder a model named: `exists` is also `True` for
+  a file.
 - `read_json(path)`, `write_json(path, value)`: JSON file I/O.
 - `read_jsonl(path)`, `write_jsonl(path, rows)`: JSONL file I/O.
 - `read_csv(path)`: headered CSV records, including multiline quoted fields.

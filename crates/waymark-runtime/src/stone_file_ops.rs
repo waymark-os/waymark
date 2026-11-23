@@ -162,6 +162,17 @@ pub(crate) fn path_exists(path: &Path) -> Result<bool, ShellError> {
     Ok(stone_file_adapter().stat_optional(path, false)?.is_some())
 }
 
+/// Whether `path` is a directory (`dir`) or a regular file, following
+/// symlinks like Python's `os.path.isdir`/`isfile`; a missing path, or a
+/// path through a file, is `false`.
+pub(crate) fn path_is_kind(path: &Path, dir: bool) -> Result<bool, ShellError> {
+    Ok(match stone_file_adapter().stat_optional(path, true)? {
+        Some(stat) if dir => stat.is_dir,
+        Some(stat) => stat.is_file,
+        None => false,
+    })
+}
+
 pub(crate) fn file_nonempty_probe(path: &Path) -> Result<Option<u64>, ShellError> {
     Ok(file_regular_probe(path)?.filter(|size| *size > 0))
 }
@@ -348,6 +359,86 @@ pub(crate) struct EditMismatch {
     /// 1-based lines containing the old text's first non-blank line, when the
     /// whole old text was not found (at most 3).
     pub(crate) first_line_hits: Vec<usize>,
+    /// The file's lines closest to the old text, when it was not found.
+    pub(crate) closest: Option<ClosestLines>,
+}
+
+/// The block of a file most like an edit's old text, compared line by line
+/// with whitespace ignored, so a model can copy the real text.
+pub(crate) struct ClosestLines {
+    /// 1-based first and last line of the block.
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    /// How many of the old text's lines appear in the block.
+    pub(crate) matching_lines: usize,
+    /// How many lines of the old text were compared (blank and very short
+    /// lines are skipped).
+    pub(crate) old_lines: usize,
+    /// The block's text, at most `CLOSEST_MAX_LINES` lines.
+    pub(crate) text: String,
+}
+
+const CLOSEST_MAX_LINES: usize = 12;
+const CLOSEST_MAX_LINE_CHARS: usize = 200;
+
+/// Find the block of `text` with the most lines equal to a line of `old`
+/// when whitespace is ignored. The block is as long as `old`; at least half
+/// of `old`'s compared lines must appear in it.
+pub(crate) fn closest_lines(text: &str, old: &str) -> Option<ClosestLines> {
+    let squeeze = |line: &str| line.split_whitespace().collect::<String>();
+    let wanted = old
+        .lines()
+        .map(squeeze)
+        .filter(|line| line.chars().count() >= 4)
+        .collect::<std::collections::HashSet<_>>();
+    if wanted.is_empty() {
+        return None;
+    }
+    let lines = text.lines().collect::<Vec<_>>();
+    let hits = lines
+        .iter()
+        .map(|line| wanted.contains(&squeeze(line)))
+        .collect::<Vec<_>>();
+    let window = old.lines().count().max(1).min(lines.len().max(1));
+    let mut prefix = vec![0usize; lines.len() + 1];
+    for (index, hit) in hits.iter().enumerate() {
+        prefix[index + 1] = prefix[index] + usize::from(*hit);
+    }
+    let mut best = (0usize, 0usize);
+    for start in 0..lines.len() {
+        let end = (start + window).min(lines.len());
+        let score = prefix[end] - prefix[start];
+        if score > best.1 {
+            best = (start, score);
+        }
+    }
+    let (start, score) = best;
+    if score == 0 || score * 2 < wanted.len() {
+        return None;
+    }
+    // Trim the block to its first and last matching line.
+    let end = (start + window).min(lines.len());
+    let first = (start..end).find(|index| hits[*index])?;
+    let last = (start..end).rev().find(|index| hits[*index])?;
+    let shown = lines[first..=last]
+        .iter()
+        .take(CLOSEST_MAX_LINES)
+        .map(|line| {
+            if line.chars().count() > CLOSEST_MAX_LINE_CHARS {
+                let cut: String = line.chars().take(CLOSEST_MAX_LINE_CHARS).collect();
+                format!("{cut}...")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(ClosestLines {
+        start_line: first + 1,
+        end_line: last + 1,
+        matching_lines: score.min(wanted.len()),
+        old_lines: wanted.len(),
+        text: shown.join("\n"),
+    })
 }
 
 /// Replace `old` with `new`. `required` is the exact number of matches the
@@ -392,10 +483,12 @@ pub(crate) fn edit_text_file(
         } else {
             Vec::new()
         };
+        let closest = if matches == 0 { closest_lines(&text, old) } else { None };
         return Ok(Err(EditMismatch {
             matched: matches,
             match_lines,
             first_line_hits,
+            closest,
         }));
     }
     let replace_every = replace_all || required.is_some();

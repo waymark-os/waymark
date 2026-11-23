@@ -197,7 +197,7 @@ pub(crate) const HIGHER_ORDER_BUILTINS: &[&str] = &[
 pub(crate) fn builtin_call_raises(name: &str, has_expect: bool) -> Option<&'static [&'static str]> {
     let raises: &'static [&'static str] = match name {
         "cat" | "open" | "read_text" | "read_file" | "read_json" | "read_csv" | "read_jsonl"
-        | "stat" | "exists" | "ls" | "list_dir" | "cd" => FILE_READ_RAISES,
+        | "stat" | "exists" | "is_dir" | "is_file" | "ls" | "list_dir" | "cd" => FILE_READ_RAISES,
         "write_text" | "write_file" | "write_json" | "write_csv" | "write_jsonl" | "save"
         | "mkdir" | "rm" => FILE_WRITE_RAISES,
         "edit" | "edit_file" => EDIT_RAISES,

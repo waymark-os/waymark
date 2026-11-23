@@ -3235,9 +3235,9 @@ with `excerpt` against the reference patch.
 |---|---|---|
 | resolved | 11/130 | 20/130 |
 | died | 17 | 16 |
-| runs that cut a file the reference fix changes | 80 | 79 |
-| fix lines inside the cut, runs cutting it in both | 130 of 512 | 178 of 512 |
-| of those 71 runs, all fix lines inside the cut | 22 | 31 |
+| runs that cut a file the reference fix changes | 93 | 92 |
+| fix lines inside the cut, runs cutting it in both | 161 of 627 | 229 of 627 |
+| of those 91 runs, all fix lines inside the cut | 28 | 40 |
 
 Paired by draft and task, 11 runs resolve only in B and 2 only in A
 (two-sided sign test p ≈ 0.02). Most B-only resolves are runs where A's
@@ -3250,7 +3250,9 @@ changes in 10 of 13 task files; it missed on django-11087 (picked
 class rather than its `draw`). Picked names are sometimes worse than
 the drafts' cuts: on the large sympy-12489 file, whose fix touches 24
 functions, they gave a 9-line view where some drafts saw up to 19, and
-w07 on scikit-learn-14087 lost all three fix lines.
+on scikit-learn-14087 three drafts went from all three fix lines to none
+(Qwen picked `LogisticRegressionCV` and `fit`, both large). Counts include runs that died: the cut is logged before the
+failure (an earlier count read only runs that ended, 130 vs 178 of 512).
 
 Both versions resolve fewer than e30 did with the same drafts (18). 22
 runs (10 in A, 12 in B, mostly the same draft and task in both) died
@@ -3261,6 +3263,25 @@ both versions alike. Asking the model which functions matter and cutting
 around them is worth a language-level answer: the drafts did not do it
 on their own (e30), or did it through a hand-written locate (e31) whose
 names were not logged.
+
+Built after e32. The JSON failures were the server's: its JSON mode
+cut off long string answers that the same request, sent without JSON
+mode, answered as valid JSON; it has since been fixed. Apart from that,
+`model.ask(..., output=str)` now asks for the reply text itself, without
+JSON mode or a `{"value": ...}` wrapper (4dad312), so a test file or
+patch no longer needs every quote and newline escaped. Of the other e32
+deaths, six were w09 putting its test under a path that is a file
+(`testing/test_setuponly.py/test_issue_repro.py`): its locate step
+guarded the model's folder with `exists()`, which is also true for a
+file. `is_dir(path)` and `is_file(path)` now say what such a guard
+means, and `exists()`'s help points to them. Four were w02 edits whose
+old text was not in the file; in three, the cut had left out the code to
+change, and the model made it up (the closest real text is about 60%
+similar and far from the fix), which is the cut problem above. In the
+fourth, the model copied code from the issue's traceback; an edit that
+finds nothing now names the file's closest block, as long as the old
+text, where at least half of its lines appear when spaces are ignored,
+and shows those lines to copy from.
 
 ## 6. Realistic Examples
 

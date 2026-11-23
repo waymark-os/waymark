@@ -4081,6 +4081,7 @@ impl Evaluator<'_> {
             "read_text" | "read_file" => self.eval_read_text_call(call),
             "stat" => self.eval_stat_call(call),
             "exists" => self.eval_exists_call(call),
+            "is_dir" | "is_file" => self.eval_path_kind_call(call),
             "mkdir" => self.eval_mkdir_call(call),
             "rm" => self.eval_rm_call(call),
             "edit" | "edit_file" => self.eval_edit_call(call),
@@ -5028,6 +5029,24 @@ impl Evaluator<'_> {
         )))
     }
 
+    /// `is_dir(path)` / `is_file(path)`.
+    fn eval_path_kind_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let name = call.name.as_str();
+        let [path] = call.positional.as_slice() else {
+            return Err(stone_error(name, format!("{name}() requires exactly one path")));
+        };
+        if !call.named.is_empty() {
+            return Err(stone_error(name, format!("{name}() takes no keyword arguments")));
+        }
+        let path = self.eval_expr_value(path)?.into_nu_value(name)?;
+        let path = value_to_path_string(&path, name)?;
+        let target = self.resolve_script_path(&path)?;
+        Ok(RuntimeValue::Nu(Value::bool(
+            crate::stone_file_ops::path_is_kind(&target, name == "is_dir")?,
+            Span::unknown(),
+        )))
+    }
+
     fn eval_list_dir_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
         let path_expr = match call.positional.as_slice() {
             [] => None,
@@ -5939,6 +5958,7 @@ impl Evaluator<'_> {
                 mismatch.matched,
                 &mismatch.match_lines,
                 &mismatch.first_line_hits,
+                mismatch.closest.as_ref(),
                 replace_all,
             ))),
         }
@@ -16778,6 +16798,8 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "sorted",
     "stat",
     "exists",
+    "is_dir",
+    "is_file",
     "str",
     "sum",
     "to_json",
@@ -23927,6 +23949,62 @@ except ExpectationFailed as error:
     }
 
     #[test]
+    fn an_edit_that_misses_shows_the_closest_lines() -> Result<(), ShellError> {
+        let (engine_state, mut stack, root) = test_engine("edit-closest")?;
+        let file = root.join("calc.py");
+        std::fs::write(
+            &file,
+            "def other():\n    return 0\n\n\ndef mean(values):\n    total = sum(values)\n    count = len(values)\n    return total / count\n",
+        )
+        .expect("write fixture");
+        let path = file.display().to_string();
+        // Wrong indentation and one line copied wrongly: the real block is shown.
+        let source = format!(
+            r#"try:
+    edit("{path}", "  total = sum(values)\n  count = len(values)\n  return total / max(count, 1)\n", "x")
+    found = None
+except ExpectationFailed as error:
+    found = error
+try:
+    edit("{path}", "if number == 0:\n    return formats.number_format(number)\n", "x")
+    invented = None
+except ExpectationFailed as error:
+    invented = error
+emit({{
+    "closest": found.result.closest,
+    "message": found.message,
+    "invented": "closest" in invented.result,
+}})"#
+        );
+        let program = lower_source(&source)?;
+        let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        let value = json::pipeline_to_json_value(output, nu_protocol::Span::unknown())?;
+        assert_eq!(
+            value["closest"],
+            json_value!({
+                "start_line": 6,
+                "end_line": 7,
+                "matching_lines": 2,
+                "old_lines": 3,
+                "text": "    total = sum(values)\n    count = len(values)",
+            })
+        );
+        let message = value["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("the closest text in the file is lines 6-7, where 2 of the old text's 3 lines appear when spaces are ignored; copy from it exactly:\n    total = sum(values)\n    count = len(values)"),
+            "{message}"
+        );
+        // Text that is not in the file at all gets no closest block.
+        assert_eq!(value["invented"], json_value!(false));
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read"),
+            "def other():\n    return 0\n\n\ndef mean(values):\n    total = sum(values)\n    count = len(values)\n    return total / count\n"
+        );
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
     fn expect_checks_process_results_and_edits() -> Result<(), ShellError> {
         let (engine_state, mut stack, root) = test_engine("expect-checks")?;
         let file = root.join("conf.txt");
@@ -26701,6 +26779,8 @@ emit({
     "listed": entries[0].name,
     "listed_type": entries[0].type,
     "exists": [exists("nested/out.txt"), exists("nested"), exists("nested/missing.txt")],
+    "is_dir": [is_dir("nested"), is_dir("nested/out.txt"), is_dir("nested/out.txt/x"), is_dir("nested/missing")],
+    "is_file": [is_file("nested/out.txt"), is_file("nested"), is_file("nested/out.txt/x"), is_file("nested/missing.txt")],
 })
 "#,
         )?;
@@ -26715,7 +26795,9 @@ emit({
                 "is_file": true,
                 "listed": "out.txt",
                 "listed_type": "file",
-                "exists": [true, true, false]
+                "exists": [true, true, false],
+                "is_dir": [true, false, false, false],
+                "is_file": [true, false, false, false]
             })
         );
 

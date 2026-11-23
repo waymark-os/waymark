@@ -1054,7 +1054,29 @@ change = diff(since=base)
             r#"has_input = exists("/app/input.txt")"#,
             r#"kind = "django" if exists("/app/tests/runtests.py") else "other""#,
         ],
-        avoid: &["Do not write stat(path) is not None; stat() raises for a missing path."],
+        avoid: &[
+            "Do not write stat(path) is not None; stat() raises for a missing path.",
+            "exists() is True for a file too. Before putting a file under a path a model gave as a folder, check is_dir(path); a test file path like `tests/test_a.py` is not a folder.",
+        ],
+        aliases: &[],
+    },
+    StoneHelpEntry {
+        name: "is_dir",
+        signature: "is_dir(path: str) -> bool",
+        use_when: "Use to test whether a path is a directory, as Python's os.path.isdir does, for example before writing a file under a folder a model named. A missing path, a file, and a path through a file are False; symlinks are followed.",
+        examples: &[
+            r#"test_dir = "tests" if is_dir("tests") else "."
+path = test_dir + "/test_issue_repro.py""#,
+        ],
+        avoid: &["Do not use exists() for this: it is True for a file too."],
+        aliases: &[],
+    },
+    StoneHelpEntry {
+        name: "is_file",
+        signature: "is_file(path: str) -> bool",
+        use_when: "Use to test whether a path is a regular file, as Python's os.path.isfile does. A missing path, a directory, and a path through a file are False; symlinks are followed.",
+        examples: &[r#"has_setup = is_file("setup.py")"#],
+        avoid: &[],
         aliases: &[],
     },
     StoneHelpEntry {
