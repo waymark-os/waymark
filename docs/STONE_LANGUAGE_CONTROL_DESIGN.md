@@ -3283,6 +3283,39 @@ finds nothing now names the file's closest block, as long as the old
 text, where at least half of its lines appear when spaces are ignored,
 and shows those lines to copy from.
 
+**e33: e32 rerun with the server fixed (2026-11-23).** Same ten drafts,
+same two versions, same 13 tasks, with the server's JSON mode fixed and
+`output=str` returning the reply text. The drafts were not changed, so
+they do not use `is_dir`/`is_file`.
+
+| | A (as written) | B (picked names) |
+|---|---|---|
+| resolved | 15/130 | 27/130 |
+| died or timed out | 10 | 5 |
+| runs that cut a file the reference fix changes | 91 | 91 |
+| fix lines inside the cut, runs cutting it in both | 172 of 657 | 228 of 657 |
+| of those 89 runs, all fix lines inside the cut | 29 | 39 |
+
+Paired by draft and task, 14 runs resolve only in B and 2 only in A
+(two-sided sign test p ≈ 0.004). B resolves at least as many as A for
+every draft. The B-only resolves come mostly from tasks where A's cut
+left out the fix line and B's held it: django-16485 (4 drafts),
+xarray-2905 (5) and astropy-12907 (4). Qwen's first pick named a changed
+function in 9 of 12 task files, missing on the same django-11087,
+matplotlib-23299 and matplotlib-26291 files as in e32. A, at 15, is
+within run-to-run spread of e30's 18 with the same drafts; B's 27 is the
+best result on these tasks so far.
+
+No run died of a server JSON error (22 in e32), and none failed in the
+new `output=str` path. Of the 15 that did not finish: five were w09
+putting its test under a path that is a file, as in e32; three were w02
+edits whose old text was not in the file; two were w05, which asks for
+a JSON list of edits as `output=str` and parses it with `json_loads`
+(once the text stopped mid-string at about 14,000 characters, once it
+had the wrong shape), a draft that should have asked for a list of edit
+records; one was a provider timeout, one an answer missing a required
+field, and three hit the run's time limit.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
