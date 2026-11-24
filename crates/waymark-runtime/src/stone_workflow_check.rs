@@ -270,6 +270,13 @@ pub(crate) fn warnings(statements: &Block) -> Vec<String> {
             containers.insert(name.as_str());
         }
     }
+    for statement in statements.iter() {
+        if let Stmt::FunctionDef(function) = statement {
+            if let Some(warning) = constant_checked_field_warning(function, &definitions) {
+                found.push(warning);
+            }
+        }
+    }
     for_each_workflow(statements, &stages, &mut |name, views, functions| {
         if let Some(warning) = shared_state_warning(name, views, functions, &definitions, &containers) {
             found.push(warning);
@@ -1205,6 +1212,132 @@ fn for_each_workflow<'a>(
     }
 }
 
+/// A stage whose `validate=` function reads only fields that every
+/// `return` of the stage sets to the same literal (`failing=[]`): the check
+/// gives the same answer on every attempt, so a retry cannot pass it. Only
+/// stages that return `Record(field=...)` calls directly, and checks that use
+/// their argument only as `arg.field`, are judged.
+fn constant_checked_field_warning(
+    function: &FunctionDef,
+    definitions: &HashMap<&str, &FunctionDef>,
+) -> Option<String> {
+    let stage = function.stage.as_ref()?;
+    let Some(Expr::Name(handler)) = &stage.validate else {
+        return None;
+    };
+    let check = definitions.get(handler.as_str())?;
+    let param = check.params.first()?.name.as_str();
+    let mut read: Vec<&str> = Vec::new();
+    let mut uses = 0;
+    let mut field_uses = 0;
+    each_expr(&check.body, &mut |expr| match expr {
+        Expr::Name(name) if name == param => uses += 1,
+        Expr::Attribute { value, attr } if matches!(&**value, Expr::Name(name) if name == param) => {
+            field_uses += 1;
+            if !read.contains(&attr.as_str()) {
+                read.push(attr.as_str());
+            }
+        }
+        _ => {}
+    });
+    if read.is_empty() || uses != field_uses {
+        return None;
+    }
+    let mut returns: Vec<&Expr> = Vec::new();
+    each_return(&function.body, &mut returns);
+    let first = returns.first()?;
+    let mut shown = Vec::new();
+    for field in &read {
+        let constant = named_argument(first, field).filter(|value| literal_text(value).is_some())?;
+        if !returns.iter().all(|other| named_argument(other, field) == Some(constant)) {
+            return None;
+        }
+        shown.push(format!("`{field}={}`", literal_text(constant)?));
+    }
+    let name = match &stage.name {
+        Some(Expr::String(name)) => name.as_str(),
+        _ => function.name.as_str(),
+    };
+    let fields = read
+        .iter()
+        .map(|field| format!("`{param}.{field}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "stage `{name}` always returns {}, and its validate= `{handler}` reads only {fields}, so the check gives the same answer on every attempt and a retry cannot pass it. Compute the value in the stage (for a new test: run it and list the tests that fail), or check something the stage changes",
+        shown.join(", ")
+    ))
+}
+
+/// The `field=` argument of a `Record(...)` call written with names only.
+fn named_argument<'a>(expr: &'a Expr, field: &str) -> Option<&'a Expr> {
+    match expr {
+        Expr::Call(call) if call.positional.is_empty() => {
+            call.named.iter().find(|(name, _)| name == field).map(|(_, value)| value)
+        }
+        _ => None,
+    }
+}
+
+/// The source text of a literal value (`[]`, `"x"`, `None`), or `None` for
+/// anything computed.
+fn literal_text(expr: &Expr) -> Option<String> {
+    let items = |values: &[Expr]| values.iter().map(literal_text).collect::<Option<Vec<_>>>().map(|items| items.join(", "));
+    Some(match expr {
+        Expr::None => "None".to_string(),
+        Expr::Bool(value) => if *value { "True" } else { "False" }.to_string(),
+        Expr::Int(text) => text.clone(),
+        Expr::Float(value) => value.to_string(),
+        Expr::String(text) => format!("{text:?}"),
+        Expr::List(values) => format!("[{}]", items(values)?),
+        Expr::Tuple(values) => format!("({})", items(values)?),
+        Expr::Record(entries) if entries.is_empty() => "{}".to_string(),
+        _ => return None,
+    })
+}
+
+/// Every expression in `statements`, nested ones included, not looking into
+/// nested function bodies.
+fn each_expr<'a>(statements: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr)) {
+    fn walk<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
+        visit(expr);
+        for_each_child(expr, &mut |child, _| walk(child, visit));
+    }
+    for statement in statements {
+        statement_exprs(statement, &mut |expr| walk(expr, visit));
+        for body in nested_blocks(statement) {
+            each_expr(body, visit);
+        }
+    }
+}
+
+/// The value of every `return` in `statements`, not looking into nested
+/// function bodies.
+fn each_return<'a>(statements: &'a [Stmt], returns: &mut Vec<&'a Expr>) {
+    for statement in statements {
+        if let Stmt::Return(Some(value)) = statement {
+            returns.push(value);
+        }
+        for body in nested_blocks(statement) {
+            each_return(body, returns);
+        }
+    }
+}
+
+/// The statement lists directly inside a statement, except a function body.
+fn nested_blocks(statement: &Stmt) -> Vec<&[Stmt]> {
+    match statement {
+        Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => vec![&body[..]],
+        Stmt::If { then_branch, else_branch, .. } => vec![&then_branch[..], &else_branch[..]],
+        Stmt::Try { body, handlers } => {
+            let mut blocks = vec![&body[..]];
+            blocks.extend(handlers.iter().map(|handler| &handler.body[..]));
+            blocks
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn statement_exprs<'a>(statement: &'a Stmt, visit: &mut dyn FnMut(&'a Expr)) {
     match statement {
         Stmt::Assign { value, .. } | Stmt::AugAssign { value, .. } => visit(value),
@@ -1662,6 +1795,39 @@ mod tests {
         let program = lower_source(&source).expect("lower");
         validate_program(&program, &[]).expect("admitted");
         assert_eq!(warnings(&program.statements), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_check_of_a_field_the_stage_never_changes_gets_a_warning() {
+        let records = "class Repro(Record):\n    path: str\n    failing: list[str]\n\n";
+        let program_for = |body: &str, check: &str| {
+            format!("{records}def repro_fails(r):\n{check}\nworkflow task:\n    stage repro(goal=\"test\", output=Repro, validate=repro_fails, max_attempts=3):\n        write_text(\"t.py\", \"x\")\n{body}\nreport = workflow_run(task)\n")
+        };
+        let found_for = |source: String| {
+            let program = lower_source(&source).expect("lower");
+            validate_program(&program, &[]).unwrap_or_else(|error| panic!("{source}\n{error:?}"));
+            warnings(&program.statements)
+        };
+        let check = "    if len(r.failing) == 0:\n        return [\"the new test did not fail\"]\n    return []\n";
+        let found = found_for(program_for("        return Repro(path=\"t.py\", failing=[])\n", check));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with("stage `repro` always returns `failing=[]`, and its validate= `repro_fails` reads only `r.failing`"),
+            "{found:?}"
+        );
+        // The stage computes the field: no warning.
+        let computed = "        result = run([\"pytest\", \"t.py\"])\n        return Repro(path=\"t.py\", failing=[] if result.ok else [\"t.py\"])\n";
+        assert_eq!(found_for(program_for(computed, check)), Vec::<String>::new());
+        // Two returns with different literals: no warning.
+        let branches = "        if exists(\"t.py\"):\n            return Repro(path=\"t.py\", failing=[\"t.py\"])\n        return Repro(path=\"t.py\", failing=[])\n";
+        assert_eq!(found_for(program_for(branches, check)), Vec::<String>::new());
+        // The check also reads a field the stage computes: no warning.
+        let both = "    if len(r.failing) == 0 and r.path != \"\":\n        return [\"no failure\"]\n    return []\n";
+        let mixed = "        p = read_text(\"name.txt\")\n        return Repro(path=p, failing=[])\n";
+        assert_eq!(found_for(program_for(mixed, both)), Vec::<String>::new());
+        // The check hands the whole value on: not judged.
+        let whole = "    return problems_of(r)\n\ndef problems_of(x):\n    return []\n";
+        assert_eq!(found_for(program_for("        return Repro(path=\"t.py\", failing=[])\n", whole)), Vec::<String>::new());
     }
 
     #[test]

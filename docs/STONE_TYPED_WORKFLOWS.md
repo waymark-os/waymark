@@ -327,7 +327,7 @@ built otherwise:
   return a record with a boolean `ok` (`return run(cmd)`); a stage in a
   `workflow` block needs no return, since the block adds one.
 
-Two things are reported as warnings; the program still runs:
+These are reported as warnings; the program still runs:
 
 - a stage that takes input from a stage with `when=`;
 - a workflow the program declares but never runs (no `workflow_run(...)`
@@ -337,6 +337,12 @@ Two things are reported as warnings; the program still runs:
   them changes (`state["files"] = ...`, `state["notes"].append(...)`): what
   one stage hands the next is then invisible to the before-run check. Use
   `output=` and `inputs=` instead (next section).
+- a stage whose `validate=` function reads only fields that every `return`
+  of the stage sets to the same literal, such as a stage that writes a new
+  test and returns `Repro(path=..., failing=[])` without running it while
+  its check rejects an empty `failing`. The check gives the same answer on
+  every attempt, so `max_attempts` cannot help; compute the field in the
+  stage (run the test and list what fails).
 
 ## Handing Values Between Stages
 

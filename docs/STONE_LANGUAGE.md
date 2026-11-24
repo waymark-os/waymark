@@ -836,7 +836,11 @@ the producing stage does not declare or declares with another kind,
 `workflow` blocks and `workflow("name", a, b)` calls whose stages are
 top-level `@stage` functions; anything computed is checked when the
 workflow value is built. A stage that takes input from a stage with
-`when=` is a warning in `diagnostics.warnings`.
+`when=` is a warning in `diagnostics.warnings`, and so is a stage whose
+`validate=` function reads only fields that every `return` of the stage
+sets to the same literal (a stage that writes a test and returns
+`failing=[]` without running it): the check gives the same answer on
+every attempt, so a retry cannot pass it.
 
 See
 [Stone Typed Workflows](STONE_TYPED_WORKFLOWS.md) and the
