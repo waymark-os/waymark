@@ -238,6 +238,71 @@ pub(super) fn parse_issue(message: String) -> JsonValue {
     json!({"path": "$", "message": message})
 }
 
+/// Before-run warning: a `model.ask(..., output=str)` answer, or one with
+/// no `output=`, passed to `json_loads`. The reply is plain text, so a JSON answer cut off or
+/// malformed fails in `json_loads`, outside the ask's repair turns; asking
+/// for the shape (`output=list[Edit]`) lets `model.ask` check the answer
+/// and ask again. Names are matched across the program, not per scope.
+pub(super) fn text_json_warnings(statements: &[crate::stone_ast::Stmt]) -> Vec<String> {
+    use crate::stone_ast::{AssignTarget, Expr, Stmt};
+    fn is_text_ask(expr: &Expr) -> bool {
+        matches!(expr, Expr::MethodCall { method, named, .. }
+            if method == "ask"
+                && named.iter().all(|(name, value)| name != "output" || matches!(value, Expr::Name(ty) if ty == "str")))
+    }
+    fn each_statement<'a>(statements: &'a [Stmt], visit: &mut dyn FnMut(&'a Stmt)) {
+        for statement in statements {
+            visit(statement);
+            match statement {
+                Stmt::For { body, .. } | Stmt::While { body, .. } | Stmt::With { body, .. } => each_statement(body, visit),
+                Stmt::If { then_branch, else_branch, .. } => {
+                    each_statement(then_branch, visit);
+                    each_statement(else_branch, visit);
+                }
+                Stmt::Try { body, handlers } => {
+                    each_statement(body, visit);
+                    for handler in handlers {
+                        each_statement(&handler.body, visit);
+                    }
+                }
+                Stmt::FunctionDef(function) => each_statement(&function.body, visit),
+                _ => {}
+            }
+        }
+    }
+    let mut text_names = std::collections::HashSet::new();
+    each_statement(statements, &mut |statement| {
+        if let Stmt::Assign { target: AssignTarget::Name(name), value } = statement {
+            if is_text_ask(value) {
+                text_names.insert(name.clone());
+            }
+        }
+    });
+    let mut shown = Vec::new();
+    crate::stone_excerpt::visit_statements(statements, &mut |expr| {
+        let Expr::Call(call) = expr else { return };
+        if call.name != "json_loads" {
+            return;
+        }
+        let text = match call.positional.first() {
+            Some(Expr::Name(name)) if text_names.contains(name) => name.clone(),
+            Some(arg) if is_text_ask(arg) => "model.ask(...)".to_string(),
+            _ => return,
+        };
+        if !shown.contains(&text) {
+            shown.push(text);
+        }
+    });
+    shown
+        .into_iter()
+        .map(|text| {
+            format!(
+                "json_loads({text}) parses a model.ask() answer asked for as text (output=str or no output=): a reply cut off or not quite JSON fails in json_loads, and the model is not asked again. Ask for the shape instead, e.g. `class Edit(Record)` with path, old and new fields and `output=list[Edit]`; model.ask then checks the answer and sends a wrong one back for repair"
+            )
+        })
+        .collect()
+}
+
 /// Scripted model replies for unit tests, held by the session: each model
 /// call takes the next reply instead of calling the Gateway.
 #[cfg(test)]
@@ -268,7 +333,7 @@ impl TestModel {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_answer, repair_message};
+    use super::{parse_answer, repair_message, text_json_warnings};
     use serde_json::json;
 
     #[test]
@@ -292,5 +357,25 @@ mod tests {
         );
         assert!(message.contains("- $.steps[1]: expected string, got 3"));
         assert!(message.contains("missing required field `risky`"));
+    }
+
+    #[test]
+    fn warns_when_a_text_answer_is_parsed_as_json() {
+        let warnings_for = |source: &str| {
+            let program = crate::stone_ast::lower_source(source).expect("program parses");
+            text_json_warnings(&program.statements)
+        };
+        let named = warnings_for(
+            "def fix():\n    plan = model.ask(\"edits\", output=str)\n    for e in json_loads(plan):\n        print(e)\n",
+        );
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(named[0].starts_with("json_loads(plan) parses a model.ask() answer asked for as text"), "{named:?}");
+        let direct = warnings_for("x = json_loads(model.ask(\"edits\", output=str))\n");
+        assert_eq!(direct.len(), 1, "{direct:?}");
+        // No output= is text too; a later `plan = str(plan)` does not hide it.
+        let untyped = warnings_for("plan = model.ask(\"edits\")\nplan = str(plan)\np = json_loads(plan)\n");
+        assert_eq!(untyped.len(), 1, "{untyped:?}");
+        assert!(warnings_for("plan = model.ask(\"edits\", output=list[str])\nx = json_loads(\"[1]\")\n").is_empty());
+        assert!(warnings_for("plan = model.ask(\"a test file\", output=str)\nprint(plan)\n").is_empty());
     }
 }

@@ -322,7 +322,7 @@ fn keyword_only_list(expr: &Expr) -> Option<String> {
     (!shown.is_empty()).then(|| format!("[{}]", shown.join(", ")))
 }
 
-fn visit_statements<'a>(statements: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn visit_statements<'a>(statements: &'a [Stmt], visit: &mut dyn FnMut(&'a Expr)) {
     fn visit_expr<'a>(expr: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
         visit(expr);
         for_each_child(expr, &mut |child, _| visit_expr(child, visit));

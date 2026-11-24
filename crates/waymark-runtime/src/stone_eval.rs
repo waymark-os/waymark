@@ -1150,6 +1150,10 @@ fn eval_program_with_source_options(
         .state
         .handler_warnings
         .extend(crate::stone_excerpt::around_warnings(&program.statements));
+    evaluator
+        .state
+        .handler_warnings
+        .extend(stone_model::text_json_warnings(&program.statements));
     let pipeline = match entrypoint {
         Some(entrypoint) if !entrypoint.is_empty() => {
             evaluator.eval_entrypoint_program(program, input, entrypoint)

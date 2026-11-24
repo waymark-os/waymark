@@ -1537,7 +1537,10 @@ says so with `result.effects.enforced == False`.
   wrapper (a system message says so), and removes one Markdown code fence
   around the whole reply. A file, test, or patch inside a JSON string needs
   every quote and newline escaped, and depends on the provider's JSON mode
-  for a long string. A wrong answer is sent back with each problem and its
+  for a long string. Passing a text answer (`output=str`, or no
+  `output=`) to `json_loads` gets a before-run warning: a reply cut off or
+  not quite JSON then fails outside the repair turns, so ask for the shape
+  (`output=list[Edit]`) instead. A wrong answer is sent back with each problem and its
   path (`$.steps[1]: expected string, got 3`), up to `retries` times (at most 4); every attempt is an ordinary traced model call
   that hooks see. `validate=f` adds the program's own check of a well-typed
   answer: `f(answer)` returns a list of problem strings, empty (or `None`)

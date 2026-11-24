@@ -3316,6 +3316,33 @@ had the wrong shape), a draft that should have asked for a list of edit
 records; one was a provider timeout, one an answer missing a required
 field, and three hit the run's time limit.
 
+Built after e33: passing a text answer (`output=str`, or no `output=`)
+to `json_loads` gets a before-run warning that names the record type to
+ask for instead; it would have flagged w05 and w08.
+
+**e34: how much is left in choosing what to show (2026-11-24).** Two
+ceiling runs of e33 B, using the reference patch, so not a feature: the
+pick returns the functions the reference fix changes (names), or the
+fix's own line numbers (lines). Everything else is as in e33.
+
+| | e33 A | e33 B | e34 names | e34 lines |
+|---|---|---|---|---|
+| resolved | 15/130 | 27/130 | 23/130 | 30/130 |
+| fix lines inside the cut | 210 of 856 | 276 of 788 | 410 of 861 | 683 of 821 |
+| runs with all fix lines inside the cut | 28 of 91 | 41 of 91 | 47 of 94 | 84 of 92 |
+
+Paired by draft and task: B against lines, 2 against 5 (p ≈ 0.45); B
+against names, 7 against 3. The right names still miss much of the fix
+(`def fit` and `def run` match several methods, sympy-12489's fix spans
+24 functions, long functions do not fit), and doubling the runs that
+see the whole fix added three resolves. Seven of the 13 tasks are never
+resolved in any version. Qwen's pick already gets most of what choosing
+the shown code can give in this setup; showing the fix is necessary and
+far from sufficient. In the lines run, the unresolved runs split into
+32 that stop in the stage that writes a failing test, with no patch, 34 whose patch fails the workflow's own verify stage, 8
+that pass their own checks with a wrong patch, and 26 others (apply,
+fix, or run limits).
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

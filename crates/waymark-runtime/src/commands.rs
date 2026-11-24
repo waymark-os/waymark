@@ -1122,7 +1122,10 @@ path = test_dir + "/test_issue_repro.py""#,
         signature: "json_loads(text: str) -> Any",
         use_when: "Use to parse JSON text already held in a string.",
         examples: &[r#"value = json_loads(text)"#],
-        avoid: &["Use read_json(path) for JSON files."],
+        avoid: &[
+            "Use read_json(path) for JSON files.",
+            "Do not parse a model answer: ask model.ask(..., output=list[Edit]) for the shape, so a wrong answer is sent back for repair.",
+        ],
         aliases: &["from_json"],
     },
     StoneHelpEntry {
