@@ -10299,6 +10299,10 @@ impl Evaluator<'_> {
             let response = self.execute_model_request(request, &hooks, &model.meter)?;
             let content = model_response_content(&response)?;
             let transition_id = model_response_transition_id(&response);
+            if let Some(reason) = stone_model::cut_at_output_limit(&response) {
+                model.record_last(vec![transition_id], &content, false, &info);
+                return Err(host_error(model_output_cut_error(&reason, &content)));
+            }
             model.record_last(vec![transition_id.clone()], &content, true, &info);
             let label = self.model_answer_label(&model_name, &[transition_id]);
             return Ok(stone_provenance::text_value(content, label));
@@ -10324,6 +10328,11 @@ impl Evaluator<'_> {
                 let response = self.execute_model_request(request.clone(), &hooks, &model.meter)?;
                 transition_ids.push(model_response_transition_id(&response));
                 content = model_response_content(&response)?;
+                // The same request would be cut again; asking again does not help.
+                if let Some(reason) = stone_model::cut_at_output_limit(&response) {
+                    model.record_last(transition_ids, &content, false, &info);
+                    return Err(host_error(model_output_cut_error(&reason, &content)));
+                }
                 let label = self.model_answer_label(&model_name, &transition_ids);
                 let answer = stone_provenance::text_value(stone_model::text_answer(&content), label);
                 let problems = match &validate {
@@ -10394,7 +10403,17 @@ impl Evaluator<'_> {
             let response = self.execute_model_request(request.clone(), &hooks, &model.meter)?;
             transition_ids.push(model_response_transition_id(&response));
             content = model_response_content(&response)?;
+            let cut = stone_model::cut_at_output_limit(&response);
             issues = match stone_model::parse_answer(&content) {
+                // Say why, so the repair asks for a shorter answer.
+                Err(_) if cut.is_some() => vec![json!({
+                    "path": "$",
+                    "message": format!(
+                        "the answer was cut off at the output limit (finish reason `{}`) before it was complete; give a shorter answer (fewer or smaller items, no file contents beyond what is asked)",
+                        cut.as_deref().unwrap_or_default()
+                    ),
+                    "check": "output_limit",
+                })],
                 Err(message) => vec![stone_model::parse_issue(message)],
                 Ok(answer) => {
                     let target = if wrapped {
@@ -21863,6 +21882,28 @@ fn model_ask_input_error(message: impl Into<String>) -> ShellError {
     stone_error("model.ask", message)
 }
 
+/// The `ModelOutputError` for a text answer the provider cut at the
+/// output-token limit: the text is incomplete, so it is not returned.
+fn model_output_cut_error(reason: &str, answer: &str) -> Value {
+    let problem = format!(
+        "the answer was cut off at the model's output limit (finish reason `{reason}`), so the text is incomplete and is not returned"
+    );
+    json_to_nu_value(
+        json!({
+            "type": "ModelOutputError",
+            "message": format!(
+                "{problem}. Ask for less: changes as records (`class Edit(Record)` with path, old and new, and `output=list[Edit]`) instead of a whole file, or one part at a time; or pass a larger max_output_tokens="
+            ),
+            "call": "model.ask",
+            "expected": "str",
+            "issues": [{"path": "$", "message": problem, "check": "output_limit"}],
+            "attempts": 1,
+            "answer": bounded_text(answer, 2_048),
+        }),
+        Span::unknown(),
+    )
+}
+
 /// The `ModelOutputError` a program can catch when the model's answers never
 /// matched the requested type.
 fn model_output_error(ty: &TypeSpec, attempts: i64, issues: &[JsonValue], answer: &str) -> Value {
@@ -25386,6 +25427,20 @@ emit(inc(5))
             &["a", "b"],
         );
         assert_eq!(value?, json_value!([2, "str"]));
+
+        // A reply cut at the output limit is not returned as if complete, with
+        // output=str or without output=, and is not asked again.
+        for call in ["model.ask(\"rewrite a.py\", output=str)", "model.ask(\"rewrite a.py\")"] {
+            let (value, requests) = run(
+                &format!("try:\n    write_text(\"a.py\", {call})\n    emit(\"written\")\nexcept ModelOutputError as error:\n    emit([error.message, error.answer, model.last.ok])\n"),
+                &["[cut]def f():\n    \"\"\"unterminated"],
+            );
+            let value = value?;
+            assert!(value[0].as_str().unwrap_or("").starts_with("the answer was cut off at the model's output limit (finish reason `max_tokens`)"), "{value}");
+            assert_eq!(value[1], json_value!("def f():\n    \"\"\"unterminated"));
+            assert_eq!(value[2], json_value!(false));
+            assert_eq!(requests.len(), 1);
+        }
         Ok(())
     }
 
@@ -25433,6 +25488,19 @@ emit(inc(5))
         );
         assert_eq!(value?, json_value!(["Plan", "read", false]));
         assert_eq!(requests.len(), 1);
+
+        // A typed answer cut at the output limit is repaired with the reason.
+        let (value, cut_requests) = run(
+            "plan = model.ask(\"plan it\", output=Plan)\nemit(plan.steps[0].title)\n",
+            &[r#"[cut]{"steps": [{"title": "re"#, r#"{"steps": [{"title": "read"}]}"#],
+        );
+        assert_eq!(value?, json_value!("read"));
+        let repair = cut_requests[1]["messages"].as_array().expect("messages").last().expect("repair")["content"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(repair.contains("cut off at the output limit"), "{repair}");
+
         let messages = requests[0]["messages"].as_array().expect("messages");
         assert_eq!(
             messages[0],

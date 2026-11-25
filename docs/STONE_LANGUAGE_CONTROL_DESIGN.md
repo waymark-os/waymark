@@ -3417,6 +3417,31 @@ The unseen-text warning flags w09 and none of the other 120 workflows
 with `edit()` on hand (repo examples, the e9 Opus drafts, the Haiku and
 Qwen writer trials, the e33 drafts).
 
+Follow-up on the 42 Haiku and Luna runs whose verify stage could not run
+the test (2026-11-24), read from the final verify output, the patch, and
+the earlier command outputs of each run:
+
+- 19: the same crash happened earlier in the run, before any fix, almost
+  all django-11087 (the regression command crashes on Django's test
+  labels, such as `tests.delete` for `delete`). The baseline stage took
+  the crashed run as "nothing failed before", and verify then required
+  the same command to complete, so no fix could pass;
+- 12: the verify command crashed for the first time;
+- 7: the fix broke the source file: w08 and w10 fall back to asking for
+  the whole file as text, and the reply either stopped at the output
+  limit (16,384 tokens for Anthropic through the Gateway; matplotlib's
+  `__init__.py` ended in an unterminated string at line 1087) or was
+  prose ("I don't have the file contents...") written over the file. Over
+  all w08/w10 runs, 21 replaced a source file this way (14 with prose,
+  all Haiku), and none resolved;
+- 4: an error inside the new test.
+
+Built from this: `model.ask` no longer returns a text answer the provider
+cut off at the output limit; it raises `ModelOutputError` with the cut
+text in `answer`, and a cut typed answer is sent back saying it was cut.
+Not built: catching prose written over a source file, and a baseline
+stage that accepts a run that never completed.
+
 Not planned: more features for choosing what to show (e34 puts the
 ceiling close to e33 B) or for planning (the misses there are mistakes,
 not slips), and no new checks for slips not seen in runs.

@@ -312,16 +312,41 @@ pub(crate) struct TestModel {
     pub(crate) requests: Vec<JsonValue>,
 }
 
+/// Finish reasons that mean the provider stopped at the output-token limit:
+/// Anthropic `max_tokens`, OpenAI and llama.cpp `length`, the Responses API's
+/// `incomplete` / `max_output_tokens`.
+const OUTPUT_LIMIT_REASONS: &[&str] = &["max_tokens", "length", "max_output_tokens", "incomplete"];
+
+/// The finish reason of a reply the provider cut at the output-token limit.
+pub(super) fn cut_at_output_limit(response: &nu_protocol::Value) -> Option<String> {
+    let nu_protocol::Value::Record { val, .. } = response else {
+        return None;
+    };
+    match val.get("finish_reason") {
+        Some(nu_protocol::Value::String { val, .. }) if OUTPUT_LIMIT_REASONS.contains(&val.as_str()) => {
+            Some(val.clone())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 impl TestModel {
+    /// A reply starting with `[cut]` comes back with the finish reason of a
+    /// reply cut at the output limit.
     pub(super) fn reply(&mut self, request: &JsonValue) -> nu_protocol::Value {
         self.requests.push(request.clone());
         let reply = self.replies.pop_front().unwrap_or_default();
+        let (reply, finish_reason) = match reply.strip_prefix("[cut]") {
+            Some(rest) => (rest.to_string(), "max_tokens"),
+            None => (reply, "stop"),
+        };
         crate::json::json_to_nu_value(
             json!({
                 "ok": true,
                 "text": reply.clone(),
                 "content": reply,
+                "finish_reason": finish_reason,
                 "provider": "test",
                 "messages": [],
                 "usage": {"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 5, "total_tokens": 15},

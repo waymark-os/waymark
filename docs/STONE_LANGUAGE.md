@@ -1564,7 +1564,14 @@ says so with `result.effects.enforced == False`.
   `TypeError`. When no answer matches, `ModelOutputError` carries
   `expected` (the type), `issues` (each with `path` and `message`; a
   `validate=` problem also has `check: "validate"`), `attempts`, and the last
-  `answer`.
+  `answer`. A reply the provider cut off at the output-token limit (finish
+  reason `max_tokens`, `length`, or `incomplete`) is never returned as if
+  complete: a text answer (`output=str`, or no `output=`) raises
+  `ModelOutputError` at once, with the cut text in `answer` and an issue
+  whose `check` is `"output_limit"`, since asking again gets the same cut;
+  a typed answer is sent back saying it was cut off, asking for a shorter
+  one. In e35, workflows that asked for a whole source file as text wrote
+  the cut reply over the file and broke its imports.
   Every model call (`model.ask`, `model_call`) retries a temporary provider
   failure (HTTP 429 or 5xx, a dropped connection) up to 3 times, after 1, 4,
   and 16 seconds; a response that needed retries has `provider_retries`. A
