@@ -33,6 +33,7 @@ mod stone_builtins;
 mod stone_correction;
 mod stone_effects;
 mod stone_errors;
+mod stone_edit_check;
 mod stone_evidence;
 mod stone_excerpt;
 mod stone_eval;

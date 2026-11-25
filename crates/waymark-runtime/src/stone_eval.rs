@@ -1149,6 +1149,10 @@ fn eval_program_with_source_options(
     evaluator
         .state
         .handler_warnings
+        .extend(crate::stone_edit_check::unseen_edit_text_warnings(&program.statements));
+    evaluator
+        .state
+        .handler_warnings
         .extend(crate::stone_excerpt::around_warnings(&program.statements));
     evaluator
         .state
@@ -21956,9 +21960,21 @@ fn test_run_record(runner: &str, argv: &[Value], run: &Record) -> Record {
         Some("the command timed out before the runner finished".to_string())
     } else if exit_code.is_none() {
         Some(format!("the command did not run: {}", text_field("error")))
+    } else if !outcomes.complete && !outcomes.not_run_tests.is_empty() {
+        Some(format!(
+            "no test ran: {} could not be loaded or set up (an import, collection, or setup error in the test itself, so it says nothing about the code); fix the test and run it again; read output",
+            bounded_text(&outcomes.not_run_tests.join(", "), 300)
+        ))
     } else if !outcomes.complete {
         Some(format!(
             "the {runner} summary line was not found (the command crashed, collected nothing, or is not a {runner} run); read output"
+        ))
+    } else if !outcomes.not_run_tests.is_empty() {
+        Some(format!(
+            "{} test(s) failed; {} of them could not be loaded or set up, so never ran: {}",
+            outcomes.failed,
+            outcomes.not_run_tests.len(),
+            bounded_text(&outcomes.not_run_tests.join(", "), 300)
         ))
     } else if outcomes.failed > 0 {
         Some(format!("{} test(s) failed", outcomes.failed))
@@ -22001,6 +22017,7 @@ fn test_run_record(runner: &str, argv: &[Value], run: &Record) -> Record {
     record.push("passed_tests", names(&outcomes.passed_tests));
     record.push("failed_tests", names(&outcomes.failed_tests));
     record.push("skipped_tests", names(&outcomes.skipped_tests));
+    record.push("not_run_tests", names(&outcomes.not_run_tests));
     record.push(
         "problem",
         problem.map_or_else(|| Value::nothing(span), |text| Value::string(text, span)),
@@ -31511,6 +31528,7 @@ passing = run_tests(["sh", "-c", "printf 'test_a (m.T.test_a) ... ok\nRan 1 test
 crashed = run_tests(["sh", "-c", "printf 'ImportError: no module named x\n' >&2; exit 4"])
 quiet = run_tests(["sh", "-c", "printf 'no tests ran in 0.01s\n'"])
 lying = run_tests(["sh", "-c", "printf '1 passed in 0.01s\n'; exit 2"])
+broken = run_tests(["sh", "-c", "printf 'test_issue_repro (unittest.loader._FailedTest) ... ERROR\n\nRan 1 test in 0.0s\n\nFAILED (errors=1)\n' >&2; exit 1"], runner="django")
 try:
     run_tests(["true"], runner="nose")
     bad_runner = "no error"
@@ -31528,6 +31546,7 @@ emit({
     "crashed": [crashed.ok, crashed.complete, crashed.exit_code, crashed.command[0]],
     "quiet": [quiet.ok, quiet.complete, quiet.problem],
     "lying": [lying.ok, lying.problem],
+    "broken": [broken.ok, broken.complete, broken.failed_tests, broken.not_run_tests, failing.not_run_tests, broken.problem],
     "bad_runner": bad_runner,
     "bad_arg": bad_arg,
 })
@@ -31545,6 +31564,17 @@ emit({
             json_value!([true, 1, ["test_a (m.T.test_a)"], null])
         );
         assert_eq!(value["crashed"], json_value!([false, false, 4, "sh"]));
+        let broken = &value["broken"];
+        assert_eq!(broken[0], json_value!(false));
+        assert_eq!(broken[1], json_value!(false));
+        assert_eq!(broken[2], json_value!(["test_issue_repro (unittest.loader._FailedTest)"]));
+        assert_eq!(broken[3], broken[2]);
+        assert_eq!(broken[4], json_value!([]));
+        assert!(
+            broken[5].as_str().unwrap_or("").starts_with("no test ran: test_issue_repro (unittest.loader._FailedTest) could not be loaded or set up"),
+            "{}",
+            broken[5]
+        );
         assert_eq!(
             value["quiet"],
             json_value!([false, true, "no tests passed (none ran, or all were skipped)"])

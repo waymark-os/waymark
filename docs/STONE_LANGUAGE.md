@@ -1479,12 +1479,19 @@ says so with `result.effects.enforced == False`.
   such as `["bash", "-lc", ...]` or `docker exec` works. Fields: `ok`,
   `runner`, `command`, `exit_code`, `timed_out`, `complete`, `passed`,
   `failed` (failures and errors), `skipped`, `xfailed`, `passed_tests`,
-  `failed_tests`, `skipped_tests`, `problem`, `output` (the last 4000
-  characters), and `rests_on` (as for `run`). A passing run whose
+  `failed_tests`, `skipped_tests`, `not_run_tests`, `problem`, `output` (the
+  last 4000 characters), and `rests_on` (as for `run`). `not_run_tests`
+  names the tests or test files that could not be loaded or set up (an
+  import or collection error, a failing fixture or `setUpClass`); they are
+  also in `failed_tests`, but their body never ran, so they say nothing
+  about the code. A passing run whose
   `rests_on` names a model answer is the model's own check passing (for
   example, a reproduction the model wrote), not independent evidence. Counts come from the runner's final summary; `complete` is
   `False` when that summary is missing (a crash, a timeout, or a command that
-  is not a run of that runner). `ok` is `True` only when the run is complete,
+  is not a run of that runner), and when no test got to run: every failed
+  test is in `not_run_tests` and none passed. So the usual check that a new
+  test fails before the fix (`t.failed_tests if t.complete else []`) does
+  not accept a test that cannot load. `ok` is `True` only when the run is complete,
   at least one test passed, none failed, and the command exited 0; otherwise
   `problem` says why. Test names are the runner's own (pytest node ids,
   Django `name (dotted.path)`, SymPy `path::name`); passing tests are named
@@ -1624,6 +1631,17 @@ says so with `result.effects.enforced == False`.
   makes a model call, because in a session an agent may bind `r = run(...)`
   and read `r` in its next call; the last statement is the program's result
   and counts as read.
+  Stone also warns when `edit(path, old, new)` takes its old text from a
+  model answer whose `model.ask` was shown none of the file's text: nothing
+  in its prompt or `inputs=` comes from `read_text()`, a command that
+  prints a file (`cat`, `sed`, `head`, ...), a function returning such a
+  value, or a value built from one (`excerpt`, f-strings, joins). Without
+  the code the model has to guess text that must match the file exactly,
+  and the edit misses. A stage input such as `locate.source` is followed to
+  the field the earlier stage returned. The warning is not given when the
+  check cannot tell: a parameter of an ordinary function, a whole stage
+  record, a model call on a conversation other than `model`, or the output
+  of a command the model chose (it may have printed the file).
 
   ```python
   class Verdict(Record):

@@ -5,6 +5,13 @@
 //! A run is `complete` only when the runner's final summary line was found.
 //! An unparsed run (a crash before the summary, a timeout, a wrong command)
 //! is never read as passing: `run_tests()` reports `ok = False` for it.
+//!
+//! A test that could not be loaded or set up (its file fails to import, pytest
+//! cannot collect it, a fixture or `setUpClass` fails) is in `not_run_tests`
+//! as well as `failed_tests`: its body never ran, so it says nothing about the
+//! code under test. A run whose only results are such tests is not
+//! `complete`, so a check that a new test "fails before the fix" does not
+//! take a broken test for a reproduction.
 
 /// Per-test outcomes and counts read from one test run's output.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -12,6 +19,9 @@ pub(crate) struct TestOutcomes {
     pub passed_tests: Vec<String>,
     pub failed_tests: Vec<String>,
     pub skipped_tests: Vec<String>,
+    /// Tests (or test files) that could not be loaded or set up; also in
+    /// `failed_tests`.
+    pub not_run_tests: Vec<String>,
     pub passed: i64,
     /// Failures and errors together.
     pub failed: i64,
@@ -29,6 +39,16 @@ pub(crate) fn parse(runner: &str, output: &str) -> TestOutcomes {
         "sympy" => parse_sympy(output),
         _ => parse_pytest(output),
     };
+    // Nothing about the code was tested when every failure is a test that
+    // never ran and nothing passed.
+    if outcomes.complete
+        && !outcomes.not_run_tests.is_empty()
+        && outcomes.passed == 0
+        && outcomes.passed_tests.is_empty()
+        && outcomes.failed_tests.iter().all(|name| outcomes.not_run_tests.contains(name))
+    {
+        outcomes.complete = false;
+    }
     if !outcomes.complete {
         // Without the runner's summary the counts come from the names seen.
         outcomes.passed = outcomes.passed_tests.len() as i64;
@@ -80,6 +100,10 @@ fn pytest_section_header(text: &str) -> Option<&str> {
 
 fn parse_pytest(output: &str) -> TestOutcomes {
     let mut outcomes = TestOutcomes::default();
+    // `ERROR` names a collection error (a file) or a setup or teardown error
+    // (a test); `FAILED` names a test whose body ran.
+    let mut errors: Vec<String> = Vec::new();
+    let mut body_failed: Vec<String> = Vec::new();
     let lines: Vec<&str> = output.lines().collect();
     // Test names are read from the run's own progress lines (before its
     // first section) and from its last short summary, not from captured
@@ -107,6 +131,7 @@ fn parse_pytest(output: &str) -> TestOutcomes {
                 let id = rest.split(" - ").next().unwrap_or(rest);
                 if id.contains("::") || id.ends_with(".py") {
                     record_pytest(&mut outcomes, status, id);
+                    note_pytest(&mut errors, &mut body_failed, status, id);
                     continue;
                 }
             }
@@ -123,6 +148,7 @@ fn parse_pytest(output: &str) -> TestOutcomes {
         if let (Some(id), Some(status)) = (words.next(), words.next()) {
             if id.contains("::") && PYTEST_STATUSES.contains(&status) {
                 record_pytest(&mut outcomes, status, id);
+                note_pytest(&mut errors, &mut body_failed, status, id);
                 continue;
             }
         }
@@ -130,7 +156,29 @@ fn parse_pytest(output: &str) -> TestOutcomes {
             apply_pytest_counts(&mut outcomes, counts);
         }
     }
+    // A teardown error follows a body that passed or failed; a collection or
+    // setup error has no such outcome. A file without `::` is a collection
+    // error, which older pytest lists as `FAILED path.py`.
+    for id in errors {
+        if !outcomes.passed_tests.contains(&id) && !body_failed.contains(&id) {
+            push_unique(&mut outcomes.not_run_tests, &id);
+        }
+    }
+    for id in body_failed {
+        if !id.contains("::") {
+            push_unique(&mut outcomes.not_run_tests, &id);
+        }
+    }
     outcomes
+}
+
+fn note_pytest(errors: &mut Vec<String>, body_failed: &mut Vec<String>, status: &str, id: &str) {
+    let id = id.trim().to_string();
+    match status {
+        "ERROR" if !errors.contains(&id) => errors.push(id),
+        "FAILED" if !body_failed.contains(&id) => body_failed.push(id),
+        _ => {}
+    }
 }
 
 /// The run's counts are those of the last summary line seen.
@@ -197,6 +245,17 @@ fn django_id(text: &str) -> Option<&str> {
     (plain(name) && plain(path)).then_some(text)
 }
 
+/// A Django (unittest) id for a test module that failed to import, or for a
+/// class or module setup that raised: no test body in it ran.
+fn django_not_run(id: &str) -> bool {
+    // `name (unittest.loader._FailedTest)`, or with the name repeated after
+    // the class on newer Pythons.
+    id.contains("(unittest.loader._FailedTest")
+        || id.contains("(unittest.loader.ModuleImportFailure")
+        || id.starts_with("setUpClass (")
+        || id.starts_with("setUpModule (")
+}
+
 fn parse_django(output: &str) -> TestOutcomes {
     let mut outcomes = TestOutcomes::default();
     let mut pending: Option<String> = None;
@@ -213,6 +272,9 @@ fn parse_django(output: &str) -> TestOutcomes {
                     push_unique(&mut outcomes.passed_tests, &id);
                 } else if status == "FAIL" || status == "ERROR" || status == "unexpected success" {
                     push_unique(&mut outcomes.failed_tests, &id);
+                    if django_not_run(&id) {
+                        push_unique(&mut outcomes.not_run_tests, &id);
+                    }
                 } else if status.starts_with("skipped") {
                     push_unique(&mut outcomes.skipped_tests, &id);
                 }
@@ -222,6 +284,9 @@ fn parse_django(output: &str) -> TestOutcomes {
         if let Some(id) = text.strip_prefix("FAIL: ").or_else(|| text.strip_prefix("ERROR: ")) {
             if django_id(id.trim()).is_some() {
                 push_unique(&mut outcomes.failed_tests, id);
+                if django_not_run(id.trim()) {
+                    push_unique(&mut outcomes.not_run_tests, id);
+                }
             }
             continue;
         }
@@ -278,8 +343,16 @@ fn parse_sympy(output: &str) -> TestOutcomes {
             .trim_end_matches("[OK]")
             .trim_end_matches("[FAIL]")
             .trim_end();
-        // `sympy/core/tests/test_x.py[5] ` opens a file's results.
+        // `sympy/core/tests/test_x.py[5] ` opens a file's results;
+        // `test_x.py[?]   Failed to import` reports a file that did not load.
         if let Some((path, rest)) = text.trim().split_once(".py[") {
+            if rest.starts_with("?]") && rest.contains("Failed to import") && !path.contains(' ') {
+                let id = format!("{path}.py");
+                push_unique(&mut outcomes.failed_tests, &id);
+                push_unique(&mut outcomes.not_run_tests, &id);
+                file = None;
+                continue;
+            }
             if rest.trim_end().trim_end_matches(|c: char| c != ']').ends_with(']')
                 && !path.contains(' ')
             {
@@ -428,6 +501,102 @@ PASSED testing/test_x.py::test_outer
 
         assert!(!parse("django", "test_a (m.T.test_a) ... ok\n").complete);
         assert!(!parse("sympy", "sympy/x/tests/test_a.py[2] \ntest_a ok\n").complete);
+    }
+
+    #[test]
+    fn a_test_that_cannot_load_is_not_run_and_alone_is_not_complete() {
+        // Django: the new test module fails to import.
+        let django = parse(
+            "django",
+            "test_issue_repro (unittest.loader._FailedTest) ... ERROR
+
+======================================================================
+ERROR: test_issue_repro (unittest.loader._FailedTest)
+----------------------------------------------------------------------
+ImportError: Failed to import test module: test_issue_repro
+ModuleNotFoundError: No module named 'tests.models'
+
+----------------------------------------------------------------------
+Ran 1 test in 0.000s
+
+FAILED (errors=1)
+",
+        );
+        assert_eq!(django.failed_tests, ["test_issue_repro (unittest.loader._FailedTest)"]);
+        assert_eq!(django.not_run_tests, django.failed_tests);
+        assert!(!django.complete);
+        assert_eq!((django.passed, django.failed), (0, 1));
+
+        // An ERROR from a test body that raised is a real failure.
+        let raised = parse(
+            "django",
+            "test_a (m.T.test_a) ... ERROR\n\nRan 1 test in 0.1s\n\nFAILED (errors=1)\n",
+        );
+        assert!(raised.complete);
+        assert!(raised.not_run_tests.is_empty());
+
+        // The broken module next to tests that ran: complete, and named.
+        let mixed = parse(
+            "django",
+            "test_ok (m.T.test_ok) ... ok\ntest_issue_repro (unittest.loader._FailedTest) ... ERROR\n\nRan 2 tests in 0.1s\n\nFAILED (errors=1)\n",
+        );
+        assert!(mixed.complete);
+        assert_eq!(mixed.not_run_tests, ["test_issue_repro (unittest.loader._FailedTest)"]);
+        assert_eq!((mixed.passed, mixed.failed), (1, 1));
+        let newer = parse(
+            "django",
+            "template_test_issue_repro (unittest.loader._FailedTest.template_test_issue_repro) ... ERROR\n\nRan 1 test in 0.0s\n\nFAILED (errors=1)\n",
+        );
+        assert_eq!(newer.not_run_tests.len(), 1);
+        assert!(!newer.complete);
+
+        // pytest: a collection error names the file.
+        let pytest = parse(
+            "pytest",
+            "==================================== ERRORS ====================================
+__________________ ERROR collecting tests/test_issue_repro.py __________________
+E   ModuleNotFoundError: No module named 'numpy'
+=========================== short test summary info ============================
+ERROR tests/test_issue_repro.py - ModuleNotFoundError: No module named 'numpy'
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+1 error in 0.12s
+",
+        );
+        assert_eq!(pytest.not_run_tests, ["tests/test_issue_repro.py"]);
+        assert!(!pytest.complete);
+        let older = parse(
+            "pytest",
+            "FAILED testing/test_issue_repro.py\n!!!! Interrupted: 1 errors during collection !!!!\n1 error in 0.04s\n",
+        );
+        assert_eq!(older.not_run_tests, ["testing/test_issue_repro.py"]);
+        assert!(!older.complete);
+
+        // A setup error has no body outcome; a teardown error follows one.
+        let setup = parse(
+            "pytest",
+            "t.py::test_a ERROR [ 50%]\nt.py::test_b PASSED [100%]\nt.py::test_b ERROR [100%]\n==== 1 passed, 2 errors in 0.10s ====\n",
+        );
+        assert!(setup.complete);
+        assert_eq!(setup.not_run_tests, ["t.py::test_a"]);
+        let failed = parse("pytest", "FAILED t.py::test_a - assert 1 == 2\n1 failed in 0.1s\n");
+        assert!(failed.complete && failed.not_run_tests.is_empty());
+
+        // SymPy: the file fails to import.
+        let sympy = parse(
+            "sympy",
+            "sympy/polys/matrices/tests/test_issue_repro.py[?]   Failed to import      [FAIL]
+
+________________________________________________________________________________
+___________ /testbed/sympy/polys/matrices/tests/test_issue_repro.py ____________
+ModuleNotFoundError: No module named 'numpy'
+
+=========== tests finished: 0 passed, 1 exceptions, in 0.00 seconds ============
+",
+        );
+        assert_eq!(sympy.failed_tests, ["sympy/polys/matrices/tests/test_issue_repro.py"]);
+        assert_eq!(sympy.not_run_tests, sympy.failed_tests);
+        assert!(!sympy.complete);
+        assert_eq!(sympy.failed, 1);
     }
 
     #[test]

@@ -1615,7 +1615,7 @@ fn host_field_kind(ty: &str, attr: &str) -> Option<(Kind, &'static str)> {
         "ok" | "timed_out" | "complete" => Kind::Bool,
         "passed" | "failed" | "skipped" | "xfailed" => Kind::Int,
         "runner" | "output" => Kind::Str,
-        "passed_tests" | "failed_tests" | "skipped_tests" | "command" => Kind::List,
+        "passed_tests" | "failed_tests" | "skipped_tests" | "not_run_tests" | "command" => Kind::List,
         "problem" => {
             return Some((
                 Kind::Optional(Box::new(Kind::Str)),

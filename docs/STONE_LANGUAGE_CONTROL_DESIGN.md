@@ -3343,6 +3343,84 @@ far from sufficient. In the lines run, the unresolved runs split into
 that pass their own checks with a wrong patch, and 26 others (apply,
 fix, or run limits).
 
+**e35: the same A/B on Haiku 5.5 and gpt-6-luna (2026-11-24).** The e33
+drafts and tasks, with the drafts' own cuts (A) against Qwen's picked
+names (B), run with two stronger models.
+
+| | A | B | resolved only in A / only in B | sign test |
+|---|---|---|---|---|
+| Qwen (e33) | 15/130 | 27/130 | 2 / 14 | p ≈ 0.004 |
+| Haiku 5.5 | 28/130 | 30/130 | 3 / 5 | p ≈ 0.73 |
+| gpt-6-luna | 21/130 | 25/130 | 5 / 9 | p ≈ 0.42 |
+
+Choosing what to show helps every model in the same direction, and helps
+the weakest one most: with it Qwen reaches Haiku's level without it.
+Three drafts resolve almost nothing for any model, each because of a
+mistake in the draft that is visible before it runs:
+
+- w01: the stage that writes a failing test never runs it, so its check
+  can never pass (the constant-check warning flags it);
+- w05: asks for a list of edits as text and parses it with `json_loads`;
+  25 of Haiku's 26 runs die there (the `json_loads` warning flags it);
+- w09: asks the model for the exact text to replace in a file the call
+  never shows it; the edit misses, the error is caught into a note, and
+  the stage ends with no change. No check flags this yet.
+
+On the other seven drafts (364 Haiku and Luna runs): 102 resolved; 114
+patches failed the draft's own test; 44 passed the draft's own checks
+with a wrong patch; 30 and 21 stopped in the fix and test-writing stages;
+9 died. In 42 runs the model's new test could not even load (an import
+error, a Django model outside an app, a file pytest could not collect),
+yet the test-writing stage took it as "fails before the fix", because
+`run_tests` counted such a test as failed; no patch can make it pass.
+The same tasks fail for every model (django-11087, sympy-12489,
+sphinx-10673, pytest-5840, sympy-23413). Haiku used about 24K input and
+10K output tokens per run, Luna about 12K and 9.5K.
+
+**Reading: the language as the models' interface.** Model capability sets
+the ceiling. The language's job is the one a good interface does for a
+weak user: prevent slips (the intent is right, the action goes wrong)
+and recover from them. Every gain so far is a prevented slip: a
+malformed answer sent back for repair, a fabricated "done" caught, a
+dead draft flagged, the right code shown. What is left in these runs is
+mostly mistakes (the intent is wrong: a fix narrower than the issue, a
+test as narrow as the fix), which no interface fixes. So features are
+judged on weak models first, by slips prevented and by how much of the
+gap to a strong model they close.
+
+**Exit plan for the SWE milestone (2026-11-24).**
+
+1. Close the slips measured above: `run_tests` reports tests that could
+   not be loaded or set up, and a run in which no test got to run is not
+   complete, so the drafts' usual "fails before the fix" check rejects a
+   broken test; a before-run warning when a model call must quote text
+   from a file the call never shows (w09).
+2. Writer trial with the warnings shown in Qwen's repair rounds: ten new
+   drafts, aiming for none dead on arrival (three of ten in e33), then
+   run them.
+3. Baseline interface: the same models, Gateway and 13 tasks in a plain
+   command loop with no Stone workflow, so that "Stone is the better
+   interface" is measured, not assumed.
+4. Write up, then move to safety (test tampering first).
+
+Step 1 built (2026-11-24, uncommitted at first): `run_tests` has
+`not_run_tests`, and a run whose only failures are tests that could not
+be loaded or set up is not `complete`. Replayed on the first test run of
+each e35 run on the seven working drafts (336 runs), it rejects 44 broken
+tests (13 of them in runs that later died on that test at verify, 9 in
+runs that were resolved anyway, all genuinely broken: a missing module, a
+syntax error, a missing fixture or test folder). Most of the 42 runs
+counted above as lost to an unloadable test had a test that loaded and
+failed properly at first and broke only at verify (the verify command
+crashed, or the fix broke an import), which this change does not catch.
+The unseen-text warning flags w09 and none of the other 120 workflows
+with `edit()` on hand (repo examples, the e9 Opus drafts, the Haiku and
+Qwen writer trials, the e33 drafts).
+
+Not planned: more features for choosing what to show (e34 puts the
+ceiling close to e33 B) or for planning (the misses there are mistakes,
+not slips), and no new checks for slips not seen in runs.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

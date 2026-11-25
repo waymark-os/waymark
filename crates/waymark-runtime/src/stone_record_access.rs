@@ -60,8 +60,8 @@ pub(crate) fn host_record_fields(ty: &str) -> Option<&'static [&'static str]> {
     Some(match ty {
         "TestRun" => &[
             "ok", "runner", "command", "exit_code", "timed_out", "complete", "passed", "failed",
-            "skipped", "xfailed", "passed_tests", "failed_tests", "skipped_tests", "problem",
-            "output", "files", "rests_on", "seq",
+            "skipped", "xfailed", "passed_tests", "failed_tests", "skipped_tests", "not_run_tests",
+            "problem", "output", "files", "rests_on", "seq",
         ],
         "FileStat" => &[
             "path", "type", "is_file", "is_dir", "is_symlink", "readonly", "size", "modified_ms",

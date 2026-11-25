@@ -1231,6 +1231,7 @@ edit("/app/edit_example.txt", " = 1", " = 2", expect=Expect(occurrences=2))"#,
         avoid: &[
             "Do not pass empty old text; read a sample first if the replacement is risky.",
             "If the old text matches several times, add surrounding lines so it matches once instead of replacing every match blindly.",
+            "Do not ask a model for the old text without showing it the file: pass the code to model.ask (inputs={\"source\": excerpt(read_text(path), 6000, around=[\"def name\"])}), or the model guesses text that is not there.",
         ],
         aliases: &["edit_file"],
     },
@@ -1607,7 +1608,7 @@ result = run(["sh", "-c", "printf failed >&2; exit 7"], hooks={"post": record_ru
     StoneHelpEntry {
         name: "run_tests",
         signature: r#"run_tests(argv: list[str], runner: str = "pytest", cwd: str? = None, stdin: str? = None, files: dict[str, str]? = None, timeout_ms: int? = None, env: record? = None, max_stdout_bytes: int = 1048576, max_stderr_bytes: int = 1048576) -> TestRun"#,
-        use_when: "Use to run a test command and get the outcome as a TestRun record instead of scraping its output. runner is \"pytest\", \"django\" (tests/runtests.py), or \"sympy\" (bin/test). Fields: ok, runner, command, exit_code, timed_out, complete, passed, failed (failures and errors), skipped, xfailed, passed_tests, failed_tests, skipped_tests, problem, output (the last 4000 characters), rests_on (as in run(): the model answers the test command's inputs and the test files it names came from; a passing run whose tests rest on a model answer shows the model's own check passing, not an independent one). ok is True only when the runner's final summary was found, at least one test passed, none failed, and the command exited 0; problem says why otherwise, and is None when ok is True (write `t.problem or \"\"` where text is needed). Test names are the runner's own: pytest node ids, Django `name (dotted.path)`, SymPy `path::name`.",
+        use_when: "Use to run a test command and get the outcome as a TestRun record instead of scraping its output. runner is \"pytest\", \"django\" (tests/runtests.py), or \"sympy\" (bin/test). Fields: ok, runner, command, exit_code, timed_out, complete, passed, failed (failures and errors), skipped, xfailed, passed_tests, failed_tests, skipped_tests, not_run_tests (tests or test files that could not be loaded or set up: an import, collection, fixture, or setUpClass error; they are also in failed_tests, but their body never ran, so they say nothing about the code), problem, output (the last 4000 characters), rests_on (as in run(): the model answers the test command's inputs and the test files it names came from; a passing run whose tests rest on a model answer shows the model's own check passing, not an independent one). complete is False when the runner's final summary is missing, or when every failed test is in not_run_tests and none passed (no test got to run), so a check that a new test fails before the fix does not accept a test that cannot load. ok is True only when the runner's final summary was found, at least one test passed, none failed, and the command exited 0; problem says why otherwise, and is None when ok is True (write `t.problem or \"\"` where text is needed). Test names are the runner's own: pytest node ids, Django `name (dotted.path)`, SymPy `path::name`.",
         examples: &[
             r#"t = run_tests(["printf", "PASSED t.py::test_a\nFAILED t.py::test_b - boom\n1 failed, 1 passed in 0.01s\n"])
 [t.ok, t.failed_tests, t.problem]"#,
@@ -1615,7 +1616,8 @@ result = run(["sh", "-c", "printf failed >&2; exit 7"], hooks={"post": record_ru
 t.passed_tests"#,
         ],
         avoid: &[
-            "Do not treat a run with complete == False as passing: the runner crashed, timed out, or the command was not a run of that runner; read output.",
+            "Do not treat a run with complete == False as passing: the runner crashed, timed out, the command was not a run of that runner, or no test could be loaded; read output.",
+            "Do not count a test in not_run_tests as reproducing a bug: it failed to import or set up. Fix the test (imports, app or fixture setup) and run it again.",
             "Pass -rA (pytest) or --verbosity 2 (django) or -v (sympy) to list passing tests by name; failing tests are named either way.",
             "Do not pass shell strings; pass argv lists. A wrapper such as [\"bash\", \"-lc\", ...] or docker exec is fine: the record reads the combined output.",
         ],
