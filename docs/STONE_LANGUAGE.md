@@ -1541,9 +1541,11 @@ says so with `result.effects.enforced == False`.
   with a third fewer input tokens. The answer is
   parsed (a Markdown code fence is tolerated) and converted: objects become
   records, a union of records is chosen by its `Literal` field (such as
-  `kind: Literal["read"]`) or else by the first member that matches. A type
-  whose values are not all objects is wrapped as `{"value": ...}` for the
-  model, and the inner value is returned, except `str`: `output=str` asks
+  `kind: Literal["read"]`) or else by the first member that matches. A
+  record, a union of records, or a `dict` is written by the model as the
+  object itself. Any other type is wrapped as `{"value": ...}` for the
+  model, and the inner value is returned; an answer that leaves the wrapper
+  out is checked as it is. The exception is `str`: `output=str` asks
   for the reply text itself, without JSON mode or a `{"value": ...}`
   wrapper (a system message says so), and removes one Markdown code fence
   around the whole reply. A file, test, or patch inside a JSON string needs
@@ -1649,6 +1651,13 @@ says so with `result.effects.enforced == False`.
   check cannot tell: a parameter of an ordinary function, a whole stage
   record, a model call on a conversation other than `model`, or the output
   of a command the model chose (it may have printed the file).
+  Stone also warns when a scope assigns a variable named after a builtin
+  and calls that builtin, such as `edit = model.ask(...)` followed by
+  `edit(path, edit.old, edit.new)`: there is one namespace, so the call
+  reaches the variable and fails when it runs. A name assigned at the top
+  level hides the builtin everywhere; one assigned in a function or stage
+  hides it there. A variable that holds a function (a lambda or a
+  function's name) is not reported.
 
   ```python
   class Verdict(Record):

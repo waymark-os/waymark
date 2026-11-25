@@ -518,9 +518,130 @@ fn nested_blocks(statement: &Stmt) -> Vec<&[Stmt]> {
     }
 }
 
+/// Pre-run warning: a variable named after a builtin, in a scope that also
+/// calls that builtin. Stone, like Python, has one namespace, so the call
+/// reaches the variable and fails at run time. In the e36 trial a workflow
+/// stored a model answer in `edit` and then called `edit(...)`, and every
+/// run died at that line. A name assigned at the top level hides the
+/// builtin everywhere; one assigned in a function or stage hides it there.
+/// A variable that holds a function (a lambda or a function's name) may be
+/// called, so it is left alone.
+pub(crate) fn hidden_builtin_warnings(statements: &[Stmt]) -> Vec<String> {
+    let builtins: HashSet<&str> = crate::stone_eval::stone_builtin_names().iter().copied().collect();
+    let mut functions = Vec::new();
+    collect_functions(statements, &mut functions);
+    let function_names: HashSet<&str> = functions.iter().map(|function| function.name.as_str()).collect();
+    let hiding = |body: &[Stmt]| -> Vec<String> {
+        let mut assigned = Vec::new();
+        assigned_names(body, &function_names, &mut assigned);
+        let mut out: Vec<String> = Vec::new();
+        for name in assigned {
+            if builtins.contains(name.as_str()) && !function_names.contains(name.as_str()) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    };
+    let calls_in = |body: &[Stmt], name: &str| -> bool {
+        let mut found = false;
+        each_expr(body, &mut |expr| {
+            if let Expr::Call(call) = expr {
+                found |= call.name == name;
+            }
+        });
+        found
+    };
+    let mut warnings = Vec::new();
+    let mut warn = |label: &str, name: &str| {
+        warnings.push(format!(
+            "{label} assigns the variable `{name}` and also calls the builtin `{name}(...)`; Stone, like Python, has one namespace, so the variable hides the builtin and the call fails when it runs. Rename the variable (for example `{name}_result = ...` or `planned_{name} = ...`)."
+        ));
+    };
+    let globals = hiding(statements);
+    for name in &globals {
+        let anywhere = calls_in(statements, name) || functions.iter().any(|function| calls_in(&function.body, name));
+        if anywhere {
+            warn("the program", name);
+        }
+    }
+    for function in &functions {
+        let label = match function.stage.as_ref().and_then(|stage| stage.name.as_ref()) {
+            Some(Expr::String(name)) => format!("stage `{name}`"),
+            _ => format!("{}()", function.name),
+        };
+        for name in hiding(&function.body) {
+            if !globals.contains(&name) && calls_in(&function.body, &name) {
+                warn(&label, &name);
+            }
+        }
+    }
+    warnings
+}
+
+/// Names a statement list binds to values that are not functions, outside
+/// nested function bodies.
+fn assigned_names(statements: &[Stmt], functions: &HashSet<&str>, out: &mut Vec<String>) {
+    fn target_names(target: &AssignTarget, out: &mut Vec<String>) {
+        match target {
+            AssignTarget::Name(name) => out.push(name.clone()),
+            AssignTarget::Tuple(names) => out.extend(names.iter().cloned()),
+            AssignTarget::Unpack(items) => items.iter().for_each(|item| target_names(item, out)),
+            _ => {}
+        }
+    }
+    for statement in statements {
+        match statement {
+            Stmt::Assign { target, value } => {
+                let callable = match value {
+                    Expr::Lambda { .. } => true,
+                    Expr::Name(name) => functions.contains(name.as_str()),
+                    _ => false,
+                };
+                if !callable {
+                    target_names(target, out);
+                }
+            }
+            Stmt::For { targets, .. } => out.extend(targets.iter().cloned()),
+            Stmt::With { target: Some(name), .. } => out.push(name.clone()),
+            Stmt::Try { handlers, .. } => out.extend(handlers.iter().filter_map(|handler| handler.name.clone())),
+            _ => {}
+        }
+        for body in nested_blocks(statement) {
+            assigned_names(body, functions, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_variable_named_after_a_called_builtin_gets_a_warning() {
+        let hidden = |source: &str| {
+            let program = crate::stone_ast::lower_source(source).expect("program lowers");
+            hidden_builtin_warnings(&program.statements)
+        };
+        // e36 w02: the answer is stored in `edit`, then `edit(...)` is called.
+        let w02 = format!(
+            "{EDIT}def fix(path):\n    edit = model.ask(\"fix\", output=Edit)\n    edit(path, edit.old, edit.new)\n"
+        );
+        let found = hidden(&w02);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("fix() assigns the variable `edit`"), "{}", found[0]);
+        // A top-level name hides the builtin inside functions too.
+        let global = "exists = 3\ndef go():\n    return exists(\"/a\")\n";
+        assert_eq!(hidden(global).len(), 1, "{:?}", hidden(global));
+        // Assigned but never called, called but never assigned, or a function value: quiet.
+        for quiet in [
+            "def fix():\n    edit = 1\n    return edit + 1\n",
+            "def fix(path):\n    edit(path, \"a\", \"b\")\n",
+            "def fix():\n    sorted = lambda xs: xs\n    return sorted([2, 1])\n",
+            "def other():\n    edit = 1\n    return edit\ndef fix(path):\n    edit(path, \"a\", \"b\")\n",
+        ] {
+            assert!(hidden(quiet).is_empty(), "{quiet}: {:?}", hidden(quiet));
+        }
+    }
 
     fn warnings(source: &str) -> Vec<String> {
         let program = crate::stone_ast::lower_source(source).expect("program lowers");

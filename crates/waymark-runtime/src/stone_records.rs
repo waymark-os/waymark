@@ -1488,9 +1488,13 @@ pub(super) fn python_types(ty: &TypeSpec, table: &TypeTable) -> Result<String, S
     Ok(text)
 }
 
+/// A type whose answers are JSON objects, so the model writes them as they
+/// are; any other type is wrapped as `{"value": ...}`. A `dict` answer is an
+/// object already: wrapping it made a model that wrote the dict itself fail
+/// every attempt.
 fn is_object_type(ty: &TypeSpec) -> bool {
     match ty {
-        TypeSpec::Record(_) => true,
+        TypeSpec::Record(_) | TypeSpec::Dict(_) => true,
         TypeSpec::Union(members) => members.iter().all(is_object_type),
         _ => false,
     }

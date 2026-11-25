@@ -3446,6 +3446,75 @@ Not planned: more features for choosing what to show (e34 puts the
 ceiling close to e33 B) or for planning (the misses there are mistakes,
 not slips), and no new checks for slips not seen in runs.
 
+Step 2 (2026-11-24/25), three writer trials. In each, Qwen-flash writes ten
+drafts as in e30 and then runs them as written on the 13 tasks (no pick
+step). Results are compared with e33 A, the e30 drafts as written.
+
+| Trial | What the writer got | Solved / 130 | Without matplotlib-26291 | Crashed runs | Drafts solving nothing |
+|---|---|---|---|---|---|
+| e33 A | before-run errors | 15 | 8 / 120 | 10 | 2 |
+| e36 | errors, plus warnings once | 8 | 5 / 120 | 22 | 5 |
+| e37 | as e36, plus the two fixes below | 7 | 4 / 120 | 8 | 5 |
+| e38 | as e37, plus up to 3 trial runs | 14 | 10 / 120 | 7 | 1 |
+
+e36: all ten drafts passed the check. The warnings that match the dead
+e33 drafts (json_loads on a text answer, a check that can never pass,
+editing text the model was never shown) were fixed or did not come up.
+New slips killed other drafts instead:
+- `output=dict` was wrapped as `{"value": ...}` and Qwen wrote the dict
+  itself: a runtime bug, 13 of 13 runs died.
+- A variable named `edit` hid the `edit()` builtin: 8 of 13 died.
+- A homemade `===NEW===` text format.
+- Edits that never applied.
+- Test paths built twice over.
+
+Two fixes followed:
+- A `dict` answer is now written as the object itself. An answer that
+  leaves out the `{"value"}` wrapper is checked as it is.
+- A before-run warning for a variable named after a builtin the same
+  scope calls. Over 165 drafts it flags 6, all `edit`; each solved 0 of
+  13, and there were no false alarms.
+
+e37 then cut crashed runs from 22 to 8 but solved no more: the drafts
+that used to crash gave up at a stage instead.
+
+e38 adds a trial run to the writer's loop:
+- A draft that passes the check runs once on one task (matplotlib-26291)
+  with Qwen.
+- If the program crashes or a stage gives up, the writer gets how the
+  run ended (the error and line, or the failing stage and its validate=
+  problems, plus the program's last output). It is asked to fix the
+  program and keep it general. Up to 3 trial runs per draft.
+
+e38 results:
+- Six drafts got through a trial: after 1 run (5 drafts) or after 3 (1).
+  Two more failed their trials at first and passed later. Two (w01, w02)
+  failed all three.
+- The trial feedback the writer acted on:
+  - a crash on an empty old text;
+  - "no edits were applied";
+  - "the fix produced no diff";
+  - a test that could not load;
+  - and often "the new test does not fail on the unchanged code". That
+    one is the runner model's judgement on this task, not a program slip,
+    so some passes after a rewrite may be sampling luck.
+- Cost: 35 writer calls against 18, plus 20 trial runs (free Qwen; about
+  4 hours of writing at two workers).
+
+Compared with e37, which differs only in the trial runs:
+- Drafts solving nothing: 1 against 5 (p≈0.14).
+- Tasks solved without the trial task: 10 against 4 (p≈0.17); against
+  e36 and e37 pooled, 10/120 against 9/240 (p≈0.08).
+- The direction is the same on every measure. No single comparison is
+  significant: the draft set moves results about as much as any change.
+
+Reading:
+- Before-run checks remove each slip once it has been seen. Every trial
+  still turned up new ones, and the trial run catches them without
+  knowing them in advance.
+- This is the runtime giving the writer a second look, in the form a
+  check cannot.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

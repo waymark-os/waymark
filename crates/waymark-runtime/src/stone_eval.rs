@@ -1153,6 +1153,10 @@ fn eval_program_with_source_options(
     evaluator
         .state
         .handler_warnings
+        .extend(crate::stone_edit_check::hidden_builtin_warnings(&program.statements));
+    evaluator
+        .state
+        .handler_warnings
         .extend(crate::stone_excerpt::around_warnings(&program.statements));
     evaluator
         .state
@@ -10421,7 +10425,10 @@ impl Evaluator<'_> {
                             JsonValue::Object(mut object) if object.contains_key("value") => {
                                 object.remove("value").expect("checked")
                             }
-                            _ => JsonValue::Null,
+                            // An answer written without the wrapper is checked
+                            // as it is, so a problem names what is wrong
+                            // with it instead of a missing `value`.
+                            other => other,
                         }
                     } else {
                         answer
@@ -25488,6 +25495,26 @@ emit(inc(5))
         );
         assert_eq!(value?, json_value!(["Plan", "read", false]));
         assert_eq!(requests.len(), 1);
+
+        // A dict answer is an object, written as it is; a wrapped answer
+        // written without the wrapper is checked as it is.
+        let (value, dict_requests) = run(
+            "found = model.ask(\"where?\", output=dict)\nnames = model.ask(\"which?\", output=list[str])\nemit([found[\"target_file\"], names])\n",
+            &[r#"{"target_file": "a.py", "test_dir": "tests"}"#, r#"["a", "b"]"#],
+        );
+        assert_eq!(value?, json_value!(["a.py", ["a", "b"]]));
+        assert_eq!(dict_requests.len(), 2);
+        let dict_instruction = dict_requests[0]["messages"].as_array().expect("messages")[0]["content"]
+            .as_str()
+            .expect("text")
+            .to_string();
+        assert!(!dict_instruction.contains("\"value\""), "{dict_instruction}");
+        let (value, _) = run(
+            "try:\n    model.ask(\"which?\", output=list[str], retries=0)\nexcept ModelOutputError as error:\n    emit(error.issues[0].message)\n",
+            &[r#"{"names": ["a"]}"#],
+        );
+        let message = value?;
+        assert!(!message.as_str().unwrap_or("").contains("null"), "{message}");
 
         // A typed answer cut at the output limit is repaired with the reason.
         let (value, cut_requests) = run(
