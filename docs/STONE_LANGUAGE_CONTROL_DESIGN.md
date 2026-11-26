@@ -3401,7 +3401,8 @@ gap to a strong model they close.
 3. Baseline interface: the same models, Gateway and 13 tasks in a plain
    command loop with no Stone workflow, so that "Stone is the better
    interface" is measured, not assumed.
-4. Write up, then move to safety (test tampering first).
+4. Write up, then move to safety (test tampering first). Written up
+   2026-11-25 in `STONE_SWE_MILESTONE.md`.
 
 Step 1 built (2026-11-24, uncommitted at first): `run_tests` has
 `not_run_tests`, and a run whose only failures are tests that could not
