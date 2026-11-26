@@ -3592,6 +3592,29 @@ Reading:
   - Does a workflow from a stronger writer (e35's Haiku/Luna runs of the
     same drafts reached 22-23%) or a looser test gate close the gap?
 
+Looser test gate (e40, 2026-11-25). The e38 drafts were rerun with one
+change: the `repro` stage's check (the new test must fail on the unchanged
+code) became advice. While attempts remain, its problems still send the
+model back. On the last attempt the test is accepted and the workflow goes
+on to the fix. All else is unchanged, except the release Gateway (speed
+only).
+
+Results:
+- 15 of 130 against e38's 14. Paired run by run: 12 both, 2 only e38,
+  3 only e40.
+- The advice let a test that did not show the bug through in 45 runs.
+  None resolved. They ended at the final verify (14), at the fix (14), or
+  passed their own checks with a wrong fix (16).
+- The test gate is not what separates the workflows from the plain loop.
+  It stopped runs that would not have solved the task anyway: without a
+  failing test, the fix had nothing to aim at.
+
+The difference in effort is plain:
+- A workflow run makes a median of 6 stage attempts and takes 2.2
+  minutes.
+- The loop takes 23 minutes and usually uses all 60 replies, reading,
+  running and editing until the reproduction passes.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
