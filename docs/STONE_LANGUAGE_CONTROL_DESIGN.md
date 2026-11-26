@@ -3615,6 +3615,56 @@ The difference in effort is plain:
 - The loop takes 23 minutes and usually uses all 60 replies, reading,
   running and editing until the reproduction passes.
 
+Existing-test check in the plain loop (e41, 2026-11-25). First, the loop's
+wrong patches in e39, by the hidden tests:
+- 9 were submitted; 2 of them broke existing tests.
+- 19 ran out of replies; 10 of them broke existing tests.
+So a check only at submission could catch at most 2 of 65.
+
+The e41 loop runs a check after every command:
+- When the `git diff` of a tracked source file changes, it runs that
+  file's existing test file (`test_<name>.py`, up to two) on the unchanged
+  code (once, cached) and on the changed code.
+- It appends the result to the command's output: tests that passed before
+  and fail now, a test file that no longer loads, or "no test that passed
+  before fails now".
+- At submission it refuses once while tests stay broken.
+- The note says a newly failing test may check behaviour the issue asks to
+  change.
+- Checks do not cost replies; at most 16 test runs per task.
+- No check for Django, whose tests are not named after source files.
+
+Results:
+- 26 of 65, the same as e39.
+- Three tasks went up: pytest-7205 2→5, sympy-12489 1→3,
+  matplotlib-26291 4→5.
+- Three went down: matplotlib-23299 2→0, xarray-2905 2→0,
+  scikit-learn-14087 4→2.
+- The check fired in 41 runs and refused 3 submissions.
+- Median run time fell from 23 to 9 minutes (release Gateway).
+
+What it did:
+- pytest-7205: a correct fix breaks 9 old tests that the issue makes out
+  of date. Qwen kept the fix in all 5 runs (5 resolved). The neutral
+  wording did not talk it out of a correct fix.
+- sympy-12489: the check caught real breakage (5-6 tests) in mid-run, and
+  the runs repaired it.
+- xarray-2905: the note "no test that passed before fails now" came after
+  wrong fixes, and Qwen submitted them early in 4 of 5 runs. The two e39
+  runs that resolved kept working to the reply limit instead.
+- matplotlib-23299: the change is in `lib/matplotlib/__init__.py`, which
+  has no test file of that name, so the check said nothing useful. The
+  2→0 there is run-to-run variation.
+
+Reading:
+- Existing tests are the world's judgement, but only of what the issue
+  does not change. They catch breakage. They mislead in both directions:
+  out of date for a correct fix, and silent about a wrong fix that breaks
+  nothing.
+- At 5 runs per task, the net effect is zero.
+- A "nothing broke" note may read as "done" to a weak model. That is a
+  question of the interface, not of the check.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
