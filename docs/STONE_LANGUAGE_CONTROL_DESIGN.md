@@ -3515,6 +3515,83 @@ Reading:
 - This is the runtime giving the writer a second look, in the form a
   check cannot.
 
+Step 3 (2026-11-25), plain-loop baseline (e39). Setup:
+- The same Qwen-flash, Gateway, containers and grading as the workflow
+  arms, but no workflow. A fixed Stone harness loop in the style of
+  mini-swe-agent: each reply is a short thought and one bash command, run
+  in a fresh shell in `/testbed`, with the exit code and the output (cut
+  to 8,000 characters) sent back.
+- The system prompt holds the same environment facts the workflow writers
+  got (how each repository runs tests) and the usual advice: reproduce,
+  fix, verify.
+- Up to 60 replies, the same model-call budget as the workflows.
+- Qwen answers in its own tool-call format (`<parameter=command>`) in
+  1,853 of 3,034 replies. The loop accepts both formats; 39 replies were
+  neither.
+- The Gateway compares the workspace on every command. That costs 2 s
+  (pytest, xarray) to 42 s (matplotlib) per command. Workflow runs make
+  few commands and finish in 1-8 minutes. The loop makes up to 60, so it
+  got 85 minutes before stopping itself, so the clock would not bind
+  either arm.
+- 5 runs per task (65 runs).
+
+| Arm | Solved | Tasks solved at least once |
+|---|---|---|
+| Plain loop (e39) | 26 / 65 (40%) | 9 of 13 |
+| e33 B: e30 drafts with the pick step | 27 / 130 (21%) | 6 |
+| e33 A: e30 drafts as written | 15 / 130 (12%) | 4 |
+| e38: writer with trial runs | 14 / 130 (11%) | 5 |
+
+- The plain loop beats the best workflow arm: 40% against 21%, p≈0.006;
+  against e38, p<0.0001.
+- It solves four tasks no workflow arm ever solved in 50 runs each:
+  - scikit-learn-14087: 4 of 5
+  - matplotlib-23299: 2 of 5
+  - sphinx-11445: 1 of 5
+  - sympy-12489 1/5 (e33 B 1/10).
+- On django-16485 it solves 5 of 5, against 1-4 of 10.
+- The same four tasks are unsolved by every arm (django-11087,
+  pytest-5840, sphinx-10673, sympy-23413).
+- Where the workflows fail on the loop's best tasks (scikit-learn-14087,
+  django-16485, matplotlib-23299): mostly at the step that requires a
+  failing test before any fix (10-12 runs per arm), then at the final
+  verify step (9).
+- The loop also writes a reproduction in about 50 of 65 runs. A
+  reproduction that does not fail does not stop it.
+
+Loop outcomes:
+- 21 submitted and resolved.
+- 9 submitted a wrong patch.
+- 30 used all 60 replies (19 with a wrong patch, 11 with none).
+- 5 used all replies and still resolved.
+- None died.
+
+Cost:
+- Loop input per run: median 676K tokens, 67% from the provider's cache.
+  Output: median 5.4K.
+- Workflow runs did not record usage. For scale, e35 Haiku runs of the
+  same drafts used about 24K input and 10K output.
+- So the loop reads about 25 times more input, most of it the replayed
+  conversation.
+
+Reading:
+- For this model on these tasks, a fixed workflow written once by the same
+  weak model does worse than letting the model choose each step with the
+  results in front of it.
+- The workflows' gates (a failing test first; verify against it) stop runs
+  that the loop, which treats a reproduction as advice, goes on to solve.
+- What the workflow arms measured was the value of language features
+  *within* workflows. This result says the workflow form itself, as a weak
+  model writes it, costs more than those features recover.
+- It does not show that a harness cannot help. The loop is itself a
+  harness (a fixed Stone program), and its gains came from the model's
+  decisions being informed by each result.
+- Open questions before the write-up:
+  - Does the loop gain from checks at its edges, such as a verify step
+    before submitting and the safety checks?
+  - Does a workflow from a stronger writer (e35's Haiku/Luna runs of the
+    same drafts reached 22-23%) or a looser test gate close the gap?
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
