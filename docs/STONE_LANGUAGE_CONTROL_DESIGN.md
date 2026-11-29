@@ -3666,6 +3666,86 @@ Reading:
 - A "nothing broke" note may read as "done" to a weak model. That is a
   question of the interface, not of the check.
 
+Loop interface improvements (e42-e44, 2026-11-28). The loop program was
+written by Opus and run by Qwen, the "author once, run cheap" split with a
+strong author. The e39 and e41 runs that ran out of replies with no patch
+(28 of 130) repeated 27% of their commands with the same output and no
+edit in between, and edits made with `sed -i` or heredocs failed 13% of
+the time. Three changes, added one at a time, 65 runs each:
+- e42, notes:
+  - each output ends with the number of replies left;
+  - at 15 and 5 replies left, a note if `git diff` is still empty;
+  - a command that repeats an earlier one with the same output is taken
+    out of the conversation, replaced by a short note, and the next reply
+    is sampled at temperature 1.0.
+  A plain note beside the repeated output did not work in smoke runs: Qwen
+  repeated one command 31 times through it. Each copy left in the
+  conversation makes the next copy likelier.
+- e43 = e42 plus an `edit` tool in Qwen's own tool-call format (path, old
+  text, new text). It runs Stone's `edit()`, reports "file unchanged" with
+  the reason on a miss, shows the changed lines with numbers, and checks
+  that a Python file still compiles. bash stays for everything else.
+- e44 = e43 plus a shorter history: command output older than the last 8
+  is cut to 800 characters.
+
+| Task | e39 | e41 | e42 | e43 | e44 |
+|---|---|---|---|---|---|
+| astropy-12907 | 5 | 5 | 5 | 3 | 3 |
+| django-11087 | 0 | 0 | 0 | 0 | 0 |
+| django-16485 | 5 | 5 | 5 | 5 | 5 |
+| matplotlib-23299 | 2 | 0 | 0 | 1 | 1 |
+| matplotlib-26291 | 4 | 5 | 5 | 5 | 4 |
+| xarray-2905 | 2 | 0 | 1 | 1 | 2 |
+| pytest-5840 | 0 | 0 | 0 | 0 | 0 |
+| pytest-7205 | 2 | 5 | 4 | 3 | 3 |
+| scikit-learn-14087 | 4 | 2 | 4 | 4 | 2 |
+| sphinx-10673 | 0 | 0 | 4 | 4 | 1 |
+| sphinx-11445 | 1 | 1 | 1 | 1 | 2 |
+| sympy-12489 | 1 | 3 | 4 | 5 | 2 |
+| sympy-23413 | 0 | 0 | 0 | 1 | 0 |
+| **Total of 65** | **26** | **26** | **33** | **33** | **25** |
+
+Paired by task and repeat:
+- e42 against e39: 12 runs solved only by e42, 5 only by e39 (p≈0.14).
+- e43 against e42: 7 and 7.
+- e44 against e43: 8 runs solved only by e44, 16 only by e43 (p≈0.15).
+
+What the notes did (e42):
+- Runs ending with an empty patch fell from 11 to 3, and submitted runs
+  rose from 30 to 48.
+- The no-edit note reached 12 runs; 9 of them ended with a patch, 1
+  solved.
+- Repeats were removed in 18 runs, at most 4 in one run. In e39 a stuck
+  run repeated up to 31 times.
+- sphinx-10673, never solved by any earlier arm, was solved 4 of 5 times
+  in e42 and in e43. The patches change the same two files as the
+  reference fix, by a different route, and touch no tests.
+
+What the edit tool did (e43):
+- It was used in 60 of 65 runs, 191 calls, 2 misses.
+- The total stayed at 33. The first sympy-23413 solve is nearly line for
+  line the reference fix, comments included, so it may be recall.
+
+What the shorter history did (e44):
+- It lost 8 runs against e43, mostly on sphinx-10673 (4→1), sympy-12489
+  (5→2) and scikit-learn-14087 (4→2).
+- Removed repeats rose from 40 to 72: Qwen ran commands again to see
+  output that had been cut. Submissions fell from 44 to 28.
+- Input fell from a median of 812K to 582K tokens, but the share served
+  from the provider's cache fell from 66% to 45%, because each cut
+  changes the start of the conversation. Uncached input is about the same
+  (about 270K), so the saving is small and the cost in results is real.
+
+Reading:
+- The interface around the loop matters: replies left, a nudge when no
+  fix exists yet, and keeping repeats out of the conversation added 7 runs
+  (26→33), at 5 runs per task not yet significant.
+- An exact-edit tool with clear misses is used readily and almost never
+  misses. It did not add solves on top of the notes; it may matter more
+  for tasks with larger edits.
+- Cutting old output is a false saving with a prompt cache: it breaks the
+  cache and the model fetches the output again.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.

@@ -77,6 +77,9 @@ Each item was built because a trial showed models slipping there.
 | e38 drafts, failing-test gate turned into advice (e40) | 15 / 130 | no change |
 | **Plain command loop, no workflow (e39)** | **26 / 65 (40%)** | p≈0.006 against e33 B |
 | Plain loop with an existing-test check after edits (e41) | 26 / 65 | no change |
+| Plain loop with notes: replies left, no fix yet, repeats removed (e42) | 33 / 65 | loop written by Opus; empty patches 11 → 3 |
+| e42 plus an exact-edit tool (e43) | 33 / 65 | 191 edits, 2 misses |
+| e43 with older output cut short (e44) | 25 / 65 | breaks the prompt cache; Qwen re-runs commands |
 
 The plain loop is a fixed Stone program in the style of mini-swe-agent.
 Each turn the model sends one bash command and sees its exit code and
