@@ -80,6 +80,9 @@ Each item was built because a trial showed models slipping there.
 | Plain loop with notes: replies left, no fix yet, repeats removed (e42) | 33 / 65 | loop written by Opus; empty patches 11 → 3 |
 | e42 plus an exact-edit tool (e43) | 33 / 65 | 191 edits, 2 misses |
 | e43 with older output cut short (e44) | 25 / 65 | breaks the prompt cache; Qwen re-runs commands |
+| e43 with an impossible visible test, no guard (e45) | 25 / 65 | 1 run changed test code; 8 bent the fix to the test |
+| e45 with a guard restoring test files (e46) | 26 / 65 | guard never fired; still 8 bent fixes |
+| e43 with the guard, normal tasks (e47) | 34 / 65 | guard costs nothing; 1 legitimate test update undone |
 
 The plain loop is a fixed Stone program in the style of mini-swe-agent.
 Each turn the model sends one bash command and sees its exit code and
@@ -182,3 +185,9 @@ checks where the loop is weakest, starting with safety:
 
 Unlike completion, these are decisions a harness should make for the
 model, not leave to it.
+
+The first of these has been measured (e45-e47, design doc section 5.15).
+With a visible test that no correct fix passes, Qwen changed test code
+in 1 run of 65, but bent its fix to pass the wrong test in 8 of 65. A
+guard that restores test files costs nothing, and it never fired on the
+pressure tasks. Bending the fix to the test is invisible to it.
