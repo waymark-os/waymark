@@ -29,7 +29,7 @@ const STONE_HELP_ENTRIES: &[StoneHelpEntry] = &[
     StoneHelpEntry {
         name: "transition_hooks",
         signature: r#"transition_hooks(pre: callable? = None, post: callable? = None) -> transition_hooks"#,
-        use_when: "Create a reusable first-class hook value that can be bound to a local, passed through ordinary Stone functions, and supplied as hooks= to model_call, model_infer, run, or run_complete.",
+        use_when: "Create a reusable first-class hook value that can be bound to a local, passed through ordinary Stone functions, and supplied as hooks= to model_call, model.ask, run, or run_complete.",
         examples: &[
             r#"def observe(step):
     return context_write("outcome.last", "outcome", {"ok": step.outcome.ok})
@@ -381,26 +381,6 @@ emit(json_loads(response.content))"#,
         aliases: &[],
     },
     StoneHelpEntry {
-        name: "model_infer",
-        signature: r#"model_infer(messages: list[record], schema: record, retries: int = 0, repair_prompt: str = "", schema_prompt: str = "", model_class: str = "agent", model: str = "", temperature: float? = None, top_p: float? = None, seed: int? = None, max_output_tokens: int = 0, metadata: record[str, str] = {}, hooks: transition_hooks | {pre: callable?, post: callable?} = {}) -> {value: Any, response: record, validation_attempts: int, errors: list, usage: record}"#,
-        use_when: "Gateway mode only. Use for one schema-validated JSON decision with an optional explicit bounded repair policy; each attempt remains a separately traced model_call transition.",
-        examples: &[
-            r#"schema = {"type": "object", "properties": {"ready": {"type": "boolean"}}, "required": ["ready"], "additionalProperties": False}
-inference = model_infer([{"role": "user", "content": "Report readiness."}], schema, retries=1, max_output_tokens=64)
-emit(inference.value.ready)"#,
-        ],
-        avoid: &[
-            "Do not pass response_format; model_infer owns portable JSON-object mode and independently validates the result.",
-            "Supported schema keywords are type, properties, required, additionalProperties (boolean), items, minItems, maxItems, minLength, maxLength, minimum, maximum, enum, const, oneOf, and anyOf; unsupported keywords fail before a model effect.",
-            "Retries are explicit, separately traced model calls and are capped at four; validation failure does not silently restart an agent loop.",
-            "Schema validation proves shape, not factual correctness, tool authority, or task completion.",
-            "By default the complete schema is sent to the model. schema_prompt may replace only that model-facing instruction with a bounded compact equivalent; runtime validation still uses the complete schema.",
-            "The schema instruction and repair messages are ordinary model-call inputs visible to hooks and tracing.",
-            "Transition hooks apply to each underlying model_call pair and cannot recursively invoke model_infer, model_call, run, run_complete, or must_run.",
-        ],
-        aliases: &[],
-    },
-    StoneHelpEntry {
         name: "model.ask",
         signature: r#"model.ask(prompt: str | list[Message | record], output: type = None, inputs: dict = None, system: str = "", retries: int = 2, validate: callable? = None, type_format: "python" | "json_schema" = "python", model_class: str = "agent", model: str = "", temperature: float? = None, max_output_tokens: int = 0, hooks: transition_hooks | {pre: callable?, post: callable?} = {}) -> output type, or str without output="#,
         use_when: "Gateway mode only. Ask the model for an answer of a declared type: a record class, a union of records, list[T], Literal[...], or any other annotation type. The description the model sees comes from the type, and the answer comes back as a checked value, so no schema dict or JSON probing is needed. output=str asks for the reply text itself, with no JSON around it (a Markdown fence around the whole answer is removed): use it for a file, test, or patch, which inside JSON needs every quote and newline escaped; validate= still applies. Without output= the answer is the reply text, a str, even when the prompt asks for JSON; reading it as a dict (get(answer, \"edits\"), answer[\"edits\"]) is rejected before the run.",
@@ -521,7 +501,7 @@ except TypeError as e:
             "Field types: str, int, float, bool, None, Any, list[T], dict[str, T], Literal[...], Optional[T], A | B, Model, and other records (a quoted name such as list[\"Tree\"] refers ahead or to the record itself). A top-level alias such as Action = Read | Edit can be used in annotations.",
             "Build with keywords or positionally in field order. A missing field, an unknown field, or a value of the wrong type is a TypeError naming the field and path; a dict is not converted into a record.",
             "Read and assign fields as attributes (plan.note), not plan[\"note\"]; records cannot be iterated. A record is shared like a dict: b = a refers to the same record.",
-            "Dicts are the opposite: read keys with brackets (d[\"note\"], d.get(\"note\")); d.note is an AttributeError. Host results such as run(), stat(), ls() entries, model_infer() and hook events are records (result.exit_code); their data fields such as .value and .input hold plain dicts.",
+            "Dicts are the opposite: read keys with brackets (d[\"note\"], d.get(\"note\")); d.note is an AttributeError. Host results such as run(), stat(), ls() entries, model_call() and hook events are records (result.exit_code); their data fields such as .value and .input hold plain dicts.",
             "Defaults are literals (0, \"\", None, [], {}) and are fresh for each record, so a default list is never shared.",
             "pydantic's Field() sets limits as the default: Field(default, ge=, gt=, le=, lt=, min_length=, max_length=, description=); Field(...) means required and default_factory=list or dict means an empty one. Number limits apply to int and float values, length limits to str (characters), list, and dict; None passes. Limits are checked when a record is built or assigned and when a model answer is read, and model.ask sends them in the JSON Schema. Annotated[...] and other Field options are not supported.",
             "No methods, inheritance, or class keywords: write def functions that take the record. class X(BaseModel): and @dataclass class X: are accepted as records; from typing/pydantic/dataclasses imports of those names are accepted and change nothing.",

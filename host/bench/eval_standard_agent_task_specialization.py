@@ -17,7 +17,7 @@ import eval_stone_agent_authorship as base
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = ROOT.parent
 GATEWAY_ROOT = SANDBOX / "waymark-gateway"
-DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent.stone"
+DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 DEFAULT_SMOKE = GATEWAY_ROOT / "host/runner/smoke_waymark_libos_gateway_model_call.py"
 INPUT_TEXT = "pear\napple\npear\nbanana\n"
 EXPECTED_OUTPUT = "APPLE\nBANANA\nPEAR\n"
@@ -104,7 +104,7 @@ Write only the specialization suffix:
 5. Construct session/options, invoke standard_agent_control with the standard
    dispatcher, your verifier passed directly as a named function, and standard
    progress, then emit the result.
-6. Do not redefine the library. Do not call model_call, model_infer, context,
+6. Do not redefine the library. Do not call model_call, model.ask, context,
    attempt, run, write, or other tool operations directly. The verifier's one
    bounded read_file is the only direct resource effect.
 7. Include no Markdown fence. The source must be admitted Stone, not Python.
@@ -114,7 +114,7 @@ Write only the specialization suffix:
 def source_features(source: str) -> dict[str, bool]:
     forbidden_effects = (
         "model_call(",
-        "model_infer(",
+        "model.ask(",
         "context_write(",
         "context_read(",
         "attempt_",
@@ -308,7 +308,7 @@ def result_gate(
             )
     control = report.get("_control")
     expected_control = {
-        "name": "stone.standard_action_v14",
+        "name": "stone.standard_action_v15",
         "rounds": 4,
         "actions": 4,
         "tool_calls": 3,

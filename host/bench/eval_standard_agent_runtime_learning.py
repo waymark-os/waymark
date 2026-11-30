@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate V14 edit, runtime control, and structured review behavior."""
+"""Evaluate standard-agent (V15) edit, runtime control, and structured review behavior."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--run-root",
         type=Path,
-        default=ROOT / "target/runs/stone-standard-runtime-learning-v14",
+        default=ROOT / "target/runs/stone-standard-runtime-learning-v15",
     )
     parser.add_argument("--warm-build", choices=("auto", "0", "1"), default="0")
     parser.add_argument("--overwrite", action="store_true")
@@ -162,8 +162,8 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any]:
     edit_control = edit_report.get("_control", {})
     if edit_report.get("answer") != base.ANSWER:
         violations.append("edit did not reach the expected answer")
-    if edit_control.get("name") != "stone.standard_action_v14":
-        violations.append("edit did not report V14 provenance")
+    if edit_control.get("name") != "stone.standard_action_v15":
+        violations.append("edit did not report V15 provenance")
     if edit_control.get("actions") != 4 or edit_control.get("tool_calls") != 3:
         violations.append("edit action/tool counts are wrong")
     edit_counts = edit.get("trace_counts", {})

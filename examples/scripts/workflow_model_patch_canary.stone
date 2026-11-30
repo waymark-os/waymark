@@ -2,6 +2,13 @@
 # copy failure. The program keeps control authority by admitting only explicit
 # workflow_stage candidates.
 
+from typing import Literal
+
+
+class Patch(Record):
+    target: Literal["bundle_runtime_broken"]
+    replacement: Literal["bundle_runtime_path_guard", "bundle_runtime"]
+
 
 def never_ready(step):
     return workflow_evidence(False, "artifact is absent", [])
@@ -44,25 +51,7 @@ def main(input):
     if failed.ok or failed.failed_stage != "bundle_runtime_broken":
         fail("canary did not produce the expected failed workflow")
 
-    schema = {
-        "type": "object",
-        "properties": {
-            "target": {
-                "type": "string",
-                "enum": ["bundle_runtime_broken"],
-            },
-            "replacement": {
-                "type": "string",
-                "enum": [
-                    "bundle_runtime_path_guard",
-                    "bundle_runtime",
-                ],
-            },
-        },
-        "required": ["target", "replacement"],
-        "additionalProperties": False,
-    }
-    inference = model_infer(
+    choice = model.ask(
         [
             {
                 "role": "user",
@@ -98,17 +87,18 @@ def main(input):
                 }),
             },
         ],
-        schema,
+        output=Patch,
         retries=0,
         max_output_tokens=64,
     )
-    selected = workflow_patch(base, inference.value, path_guard, fixed)
+    patch = {"target": choice.target, "replacement": choice.replacement}
+    selected = workflow_patch(base, patch, path_guard, fixed)
     selected_report = workflow_run(selected)
     fallback_patch = None
     report = selected_report
     if not selected_report.ok:
         fallback_replacement = "bundle_runtime_path_guard"
-        if inference.value["replacement"] == "bundle_runtime_path_guard":
+        if choice.replacement == "bundle_runtime_path_guard":
             fallback_replacement = "bundle_runtime"
         fallback_patch = {
             "target": "bundle_runtime_broken",
@@ -125,10 +115,10 @@ def main(input):
         fail("model-authored patch did not pass the typed workflow gate")
     return {
         "answer": "live workflow patch passed",
-        "selected_patch": inference.value,
+        "selected_patch": patch,
         "selected_candidate_ok": selected_report.ok,
         "fallback_patch": fallback_patch,
-        "validation_attempts": inference.validation_attempts,
-        "transition_id": inference.response.transition_id,
+        "validation_attempts": model.last.attempts,
+        "transition_id": model.last.transition_ids[-1],
         "report": report,
     }

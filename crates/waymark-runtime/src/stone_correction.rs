@@ -29,22 +29,6 @@ const KEYWORD_SCHEMAS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "model_infer",
-        &[
-            "retries",
-            "repair_prompt",
-            "schema_prompt",
-            "model_class",
-            "model",
-            "temperature",
-            "top_p",
-            "seed",
-            "max_output_tokens",
-            "metadata",
-            "hooks",
-        ],
-    ),
-    (
         "context_write",
         &["key", "kind", "content", "status", "evidence"],
     ),

@@ -73,7 +73,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--standard-source",
         type=Path,
-        default=ROOT / "examples/scripts/standard_attempt_agent.stone",
+        default=ROOT / "examples/scripts/standard_attempt_agent_v15.stone",
     )
     parser.add_argument(
         "--smoke",

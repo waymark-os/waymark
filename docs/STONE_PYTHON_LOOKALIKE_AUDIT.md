@@ -267,7 +267,7 @@ text):**
 `stdout_nonempty`, `decision_recorded`, `all_evidence`), `context_*`,
 `agent_session`, `react_control`, `scripted_control`, `transition_hooks`,
 `correction_apply`, `current_program`, `task_spec`, `task_input`,
-`last_result`, `state`, `model_call`, `model_infer`, the remaining `env_*`
+`last_result`, `state`, `model_call`, the remaining `env_*`
 checkpoint and transaction calls, and the aliases `cat`, `echo`, `save`.
 
 ## Proposed One Spelling Per Concept
@@ -277,7 +277,7 @@ but move to internal or kernel help. Nothing is removed.
 
 | Concept | Spellings today | Proposed model-facing | Basis |
 |---|---|---|---|
-| Ask a model | `model.ask`, `model_call`, `model_infer` | `model.ask` | typed output, used by every Q2 program |
+| Ask a model | `model.ask`, `model_call` (`model_infer` removed 2026-11-30) | `model.ask` | typed output, used by every Q2 program |
 | Explore candidates | `explore()` library, functional `attempt_*`, scoped methods, `async` | `explore(...)` for the common case; scoped methods otherwise | library 3/3 first-response vs explicit 1/3 (bounded exploration experiment) |
 | Create a child | `attempt_spawn`, `attempt_fork`, `attempt_branch`, `scope.branch`, `env_fork`, `attempt_start` | `scope.branch(frontier, …)` | scoped methods passed 3/3 and are the documented preferred spelling |
 | Wait for children | `attempt_wait`, `attempt_join`, `child.wait`, `await child.wait`, `attempt_wait_any/all`, `scope.wait_any/all` | `child.wait`, `scope.wait_any`, `scope.wait_all` | same |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit checks for the V14 runtime-learning fixture sequences."""
+"""Unit checks for the standard-agent runtime-learning fixture sequences."""
 
 from __future__ import annotations
 

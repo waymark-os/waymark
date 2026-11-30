@@ -17,7 +17,10 @@ The reusable extension is
 `examples/references/standard_attempt_fork_portfolio.stone`. The driver
 combines it with the definitions in
 `examples/scripts/standard_attempt_agent.stone` because Stone does not yet have
-module imports.
+module imports. (That V14 controller was removed on 2026-11-30; the driver now
+combines the extension with `standard_attempt_agent_v15.stone`, whose actions
+are records, so the extension reads `action.tool`. The results below were
+measured with V14.)
 
 ## Control Flow
 

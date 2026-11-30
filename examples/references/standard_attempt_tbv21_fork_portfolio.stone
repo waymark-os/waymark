@@ -1,6 +1,6 @@
 # Generic forked portfolio for untouched Terminal-Bench tasks.
 #
-# The benchmark driver admits the definitions from standard_attempt_agent.stone
+# The benchmark driver admits the definitions from standard_attempt_agent_v15.stone
 # followed by this extension as one Stone module. The extension contains no task
 # identity, hidden verifier path, or domain-specific recipe.
 #
@@ -22,17 +22,10 @@ def portfolio_selection_key():
     return "decision.portfolio_selection"
 
 
-def portfolio_selection_schema():
-    return {
-        "type": "object",
-        "properties": {
-            "winner_index": {"type": "integer", "enum": [0, 1]},
-            "publish_ready": {"type": "boolean"},
-            "reason": {"type": "string", "minLength": 1, "maxLength": 1024},
-        },
-        "required": ["winner_index", "publish_ready", "reason"],
-        "additionalProperties": False,
-    }
+class PortfolioSelection(Record):
+    winner_index: Literal[0, 1]
+    publish_ready: bool
+    reason: str = Field(min_length=1, max_length=1024)
 
 
 def portfolio_phase_session(session):
@@ -153,7 +146,7 @@ def portfolio_inspection_summary(inspection):
 
 
 def portfolio_select(first, second):
-    inference = model_infer(
+    selection = model.ask(
         [
             {
                 "role": "system",
@@ -176,24 +169,17 @@ def portfolio_select(first, second):
                 ),
             },
         ],
-        portfolio_selection_schema(),
+        output=PortfolioSelection,
         retries=1,
-        repair_prompt=(
-            "Correct only the selection response shape. Preserve the judgment."
-        ),
-        schema_prompt=(
-            "Return exactly {\"winner_index\":0|1,"
-            "\"publish_ready\":boolean,\"reason\":nonempty string}."
-        ),
         model_class="agent",
         max_output_tokens=384,
     )
     return {
-        "winner_index": inference.value["winner_index"],
-        "publish_ready": inference.value["publish_ready"],
-        "reason": inference.value["reason"],
-        "transition_id": inference.response.transition_id,
-        "validation_attempts": inference.validation_attempts,
+        "winner_index": selection.winner_index,
+        "publish_ready": selection.publish_ready,
+        "reason": selection.reason,
+        "transition_id": model.last.transition_ids[-1],
+        "validation_attempts": model.last.attempts,
     }
 
 

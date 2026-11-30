@@ -1,8 +1,16 @@
 # Standard Visible Agent Control
 
-`examples/scripts/standard_attempt_agent.stone` is the standard,
+`examples/scripts/standard_attempt_agent_v15.stone` is the standard,
 fully visible Stone action controller. It is ordinary admitted source rather
 than a Rust workflow or Gateway mode.
+
+V14, `examples/scripts/standard_attempt_agent.stone`, was removed on
+2026-11-30 together with `model_infer`, which it used for its two typed model
+calls; it remains in git history (commit e2da642). The evaluation scripts in
+`host/bench` now load V15 (section "V15: Records And model.ask" below).
+The sections before it describe the controls as V14 introduced them; V15
+keeps every one, with `model.ask` and records in place of `model_infer` and
+JSON Schemas.
 
 ## Contract
 

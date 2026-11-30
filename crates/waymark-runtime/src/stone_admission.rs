@@ -195,6 +195,9 @@ fn unbound_common_name(name: &str) -> Option<&'static str> {
         "tail" => Some(
             "For the last items of a list use `last(values, n)` or `values[-n:]`; for the end of a text use `text[-n:]`. Or define your own `def tail(...)`.",
         ),
+        "model_infer" => Some(
+            "It was retired: use `model.ask(prompt, output=Type)` with a record class (`class Action(Record):` with typed fields). It checks each answer against the type and asks again with the problems named; add validate= for a rule that depends on the current state.",
+        ),
         _ => None,
     }
 }
@@ -584,7 +587,7 @@ fn validate_expr(expr: &Expr, names: &AdmissionNames) -> Result<(), ShellError> 
                             call.name,
                             expected.join(", ")
                         );
-                        if matches!(call.name.as_str(), "model_infer" | "model_call")
+                        if call.name == "model_call"
                             && matches!(
                                 received.as_str(),
                                 "schema" | "json_schema" | "output" | "output_schema" | "response_model" | "inputs" | "system"
@@ -912,12 +915,13 @@ mod tests {
         );
         // A JSON schema given to the model call is pointed at model.ask(output=).
         reject(
-            "a = model_infer([{\"role\": \"user\", \"content\": \"x\"}], schema={\"type\": \"object\"})",
-            "it accepts retries, repair_prompt",
-        );
-        reject(
-            "a = model_infer([{\"role\": \"user\", \"content\": \"x\"}], schema={\"type\": \"object\"})",
+            "a = model_call([{\"role\": \"user\", \"content\": \"x\"}], schema={\"type\": \"object\"})",
             "use `model.ask(prompt, output=Type)` with a record class",
+        );
+        // The retired typed call names its replacement.
+        reject(
+            "a = model_infer([{\"role\": \"user\", \"content\": \"x\"}], {\"type\": \"object\"})",
+            "It was retired: use `model.ask(prompt, output=Type)`",
         );
         reject(
             "try:\n    x = 1\nexcept (KeyError, ToolError):\n    pass",

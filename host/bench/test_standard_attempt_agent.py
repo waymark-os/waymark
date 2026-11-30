@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Source and admission checks for the visible standard Stone agent control."""
+"""Source and admission checks for the visible standard Stone agent control (V15)."""
 
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -12,7 +11,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "examples/scripts/standard_attempt_agent.stone"
+SOURCE = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 WAYMARK = ROOT / "target/debug/waymark"
 
 
@@ -41,10 +40,17 @@ class StandardAttemptAgentTests(unittest.TestCase):
         self.assertNotIn("react_control(", self.source)
 
     def test_control_bounds_decisions_observations_and_progress(self) -> None:
-        self.assertEqual(self.source.count("model_infer("), 2)
+        # Both model decisions (next action, completion audit) go through one
+        # visible model.ask wrapper; there is no hand-written JSON Schema.
+        self.assertNotIn("model_infer(", self.source)
+        self.assertEqual(self.source.count("= standard_ask("), 2)
+        self.assertEqual(self.source.count("agent.ask("), 1)
         self.assertNotIn("model_call(", self.source)
         self.assertNotIn("json_loads(", self.source)
-        self.assertIn('"maxItems": 1', self.source)
+        self.assertIn(
+            "actions: list[Action] = Field(min_length=1, max_length=1)",
+            self.source,
+        )
         self.assertIn("standard_bounded_messages(", self.source)
         self.assertIn("def standard_prepare_action_context(", self.source)
         self.assertIn("projection = context_project(", self.source)
@@ -86,31 +92,26 @@ class StandardAttemptAgentTests(unittest.TestCase):
         self.assertIn('"context_messages_dropped":', self.source)
         self.assertIn('"observation_truncations":', self.source)
         self.assertIn('"peak_action_context_characters":', self.source)
+        self.assertNotIn("schema_prompt", self.source)
         self.assertIn(
-            "schema_prompt=standard_schema_prompt_text()",
+            "def standard_ask(agent, prompt, output, state, retries, "
+            "max_output_tokens, hooks=None):",
             self.source,
         )
-        self.assertIn("hooks=decision_hooks", self.source)
+        self.assertIn("hooks=hooks,", self.source)
+        self.assertIn(
+            "            options[\"max_output_tokens\"],\n"
+            "            decision_hooks,\n"
+            "        )\n"
+            "        action = turn.actions[0]",
+            self.source,
+        )
         self.assertIn(
             '"decision_hooks": "first_class_transition_hooks"',
             self.source,
         )
-        prompt = re.search(
-            r'^def standard_schema_prompt_text\(\):\n    return "(.*)"$',
-            self.source,
-            flags=re.MULTILINE,
-        )
-        self.assertIsNotNone(prompt)
-        self.assertLess(len(prompt.group(1)), 1024)
-        critique_prompt = re.search(
-            r'^def standard_critique_schema_prompt_text\(\):\n    return "(.*)"$',
-            self.source,
-            flags=re.MULTILINE,
-        )
-        self.assertIsNotNone(critique_prompt)
-        self.assertLess(len(critique_prompt.group(1)), 1024)
-        self.assertIn('read_file(args["path"], max_bytes=', self.source)
-        self.assertIn('"tool": {"const": "edit"}', self.source)
+        self.assertIn("read_file(args.path, max_bytes=", self.source)
+        self.assertIn('tool: Literal["edit"]', self.source)
         self.assertIn("result = edit(", self.source)
         self.assertIn('"replacements": result.replacements', self.source)
         self.assertIn("max_stdout_bytes=min(", self.source)
@@ -126,11 +127,11 @@ class StandardAttemptAgentTests(unittest.TestCase):
         self.assertIn('"run_cleanup_wait_ms": 5000', self.source)
         self.assertIn('"run_cleanup_wait_attempts": 6', self.source)
         self.assertIn('"run_cleanup_pending"', self.source)
-        self.assertIn('"tool": {"const": "run_start"}', self.source)
-        self.assertIn('"tool": {"const": "run_complete"}', self.source)
-        self.assertIn('"tool": {"const": "run_status"}', self.source)
-        self.assertIn('"tool": {"const": "run_wait"}', self.source)
-        self.assertIn('"tool": {"const": "run_terminate"}', self.source)
+        self.assertIn('tool: Literal["run_start"]', self.source)
+        self.assertIn('tool: Literal["run_complete"]', self.source)
+        self.assertIn('tool: Literal["run_status"]', self.source)
+        self.assertIn('tool: Literal["run_wait"]', self.source)
+        self.assertIn('tool: Literal["run_terminate"]', self.source)
         self.assertIn("background=True", self.source)
         self.assertIn('"run_wait_ms": 30000', self.source)
         self.assertIn('"run_complete_timeout_ms": 900000', self.source)
@@ -180,11 +181,12 @@ class StandardAttemptAgentTests(unittest.TestCase):
         self.assertIn('"max_evidence_items": 8', self.source)
         self.assertIn('else "contradicted"', self.source)
         self.assertNotIn('else "rejected"', self.source)
+        self.assertIn('model.limit(calls=options["max_model_calls"])', self.source)
         self.assertIn(
-            'state["model_calls"] + 1 + reserved_calls > options["max_model_calls"]',
+            "if calls_left is not None and calls_left < 1 + reserved_calls:",
             self.source,
         )
-        self.assertIn('"name": "stone.standard_action_v14"', self.source)
+        self.assertIn('"name": "stone.standard_action_v15"', self.source)
         self.assertIn("def standard_current_time_budget():", self.source)
         self.assertIn("def standard_control_frame(", self.source)
         self.assertIn('"kind": "runtime_control"', self.source)
@@ -194,13 +196,10 @@ class StandardAttemptAgentTests(unittest.TestCase):
         self.assertIn('"stage": "budget_checkpoint"', self.source)
         self.assertIn('"budget_checkpoint_repair"', self.source)
         self.assertIn(
-            'state["model_calls"] >= checkpoint_at',
+            'and calls_left <= options["finalization_window"]',
             self.source,
         )
-        self.assertIn(
-            'state["model_calls"] + 4 <= options["max_model_calls"]',
-            self.source,
-        )
+        self.assertIn("and calls_left >= 4", self.source)
         self.assertIn('"stage": "blocked"', self.source)
         self.assertIn('"status": "pending"', self.source)
         self.assertNotIn('"status": "blocked"', self.source)
@@ -255,7 +254,7 @@ state = {
     "unchanged_streak": 0,
     "last_action_outcome_signature": "",
 }
-action = {"tool": "read", "input": {"path": "sample.txt"}}
+action = Read(tool="read", input=ReadInput(path="sample.txt"))
 outcome = {"ok": True, "kind": "read", "path": "sample.txt", "content": "READY\n"}
 state = standard_update_progress(action, outcome, state)
 first = standard_control_frame(state, None)

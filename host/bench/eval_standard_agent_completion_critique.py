@@ -14,7 +14,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 GATEWAY_ROOT = ROOT.parent / "waymark-gateway"
-DEFAULT_SOURCE = ROOT / "examples/scripts/standard_attempt_agent.stone"
+DEFAULT_SOURCE = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 DEFAULT_SMOKE = (
     GATEWAY_ROOT / "host/runner/smoke_waymark_libos_gateway_model_call.py"
 )
@@ -366,7 +366,7 @@ def gate_cell(
         violations.append(f"{cell['name']} control provenance is missing")
     else:
         expected = {
-            "name": "stone.standard_action_v14",
+            "name": "stone.standard_action_v15",
             "model_calls": expected_calls,
             "actions": expected_actions,
             "completion_critiques": expected_critiques,

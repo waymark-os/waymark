@@ -469,10 +469,14 @@ For a model-authored or otherwise data-driven selection, pass an exact patch
 record followed by the explicitly allowed replacement stages:
 
 ```stone
-inference = model_infer(messages, patch_schema)
+class Patch(Record):
+    target: Literal["bundle_runtime_broken"]
+    replacement: Literal["bundle_runtime_fixed", "bundle_runtime_alternate"]
+
+choice = model.ask(messages, output=Patch)
 repaired = workflow_patch(
     base,
-    inference.value,
+    {"target": choice.target, "replacement": choice.replacement},
     bundle_runtime_fixed,
     bundle_runtime_alternate,
 )
@@ -485,7 +489,7 @@ unlisted replacements fail before the workflow runs. This keeps model output
 as bounded typed data; it does not dynamically evaluate authored source or
 grant access to undeclared stages. See the runnable
 [`workflow_model_patch_canary.stone`](../examples/scripts/workflow_model_patch_canary.stone)
-for a live `model_infer` example.
+for a live `model.ask` example.
 
 The intended control pattern is:
 

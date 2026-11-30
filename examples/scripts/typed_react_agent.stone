@@ -1,44 +1,22 @@
 # Typed attempt-oriented Stone agent loop.
 #
 # This is the raw react_agent.stone control flow with one deliberate change:
-# model_infer validates each decision before Stone dispatches it. Its one
-# optional repair is another visible, budgeted model_call transition. Copy and
-# narrow ACTION_SCHEMA when a task needs a more specific action vocabulary.
+# model.ask checks each decision against the Actions type before Stone
+# dispatches it. A wrong answer is sent back once with its problems named;
+# that repair is another visible, budgeted model call. Copy and narrow the
+# Action type when a task needs a more specific action vocabulary.
+
+from pydantic import Field
+from typing import Any, Literal
 
 
-ACTION_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "actions": {
-            "type": "array",
-            "minItems": 1,
-            "items": {
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "tool": {
-                                "type": "string",
-                                "enum": ["read", "write", "run_linux", "finish"],
-                            },
-                            "input": {"type": "object"},
-                        },
-                        "required": ["tool", "input"],
-                        "additionalProperties": False,
-                    },
-                    {
-                        "type": "object",
-                        "properties": {"final": {"type": "object"}},
-                        "required": ["final"],
-                        "additionalProperties": False,
-                    },
-                ],
-            },
-        },
-    },
-    "required": ["actions"],
-    "additionalProperties": False,
-}
+class Action(Record):
+    tool: Literal["read", "write", "run_linux", "finish"]
+    input: dict[str, Any]
+
+
+class Actions(Record):
+    actions: list[Action] = Field(min_length=1)
 
 
 def typed_react_agent():
@@ -52,7 +30,7 @@ def typed_react_agent():
     messages = [
         {
             "role": "system",
-            "content": "Return JSON only as {\"actions\":[...]}. Each action is either {\"tool\":\"read|write|run_linux|finish\",\"input\":{...}} or {\"final\":{...}}. Use argv lists for run_linux. After an observation, choose another tool action or finish.",
+            "content": "Choose the next actions. Each action is a tool (read, write, run_linux, or finish) with its input; finish's input is the final result. Use argv lists for run_linux. After an observation, choose another tool action or finish.",
         },
         {
             "role": "user",
@@ -65,19 +43,17 @@ def typed_react_agent():
     # or replace the prompt with task-specific correction guidance. The runtime
     # caps retries at four and never restarts this surrounding loop implicitly.
     for round in range(max_rounds):
-        inference = model_infer(
+        decoded = model.ask(
             messages,
-            ACTION_SCHEMA,
+            output=Actions,
             retries=1,
-            repair_prompt="Correct only the response shape. Preserve the intended next action.",
             model_class="agent",
             max_output_tokens=512,
         )
-        decoded = inference.value
-        actions = decoded["actions"]
+        actions = decoded.actions
         messages.append({
             "role": "assistant",
-            "content": inference.response.content,
+            "content": model.last.reply,
         })
         saw_tool = False
 
@@ -88,16 +64,12 @@ def typed_react_agent():
                     code="turn_limit_exceeded",
                 )
             turns += 1
-            tool = get(action, "tool", "")
-            final = get(action, "final", None)
-
-            if final is not None:
-                return final
+            tool = action.tool
             if tool == "finish":
-                return action["input"]
+                return action.input
 
             saw_tool = True
-            args = action["input"]
+            args = action.input
             if tool == "read":
                 result = {"ok": True, "content": read_text(args["path"])}
             elif tool == "write":
@@ -121,17 +93,17 @@ def typed_react_agent():
                         "cleanup": cleanup,
                     }
             else:
-                # The schema prevents an unknown tool value from reaching this
-                # branch. Keep it as a defensive assertion for future edits.
+                # The Action type prevents an unknown tool value from reaching
+                # this branch. Keep it as a defensive assertion for future edits.
                 fail(
-                    "schema-admitted unsupported tool: " + tool,
+                    "type-admitted unsupported tool: " + tool,
                     code="invalid_model_response",
                 )
 
             messages.append({
                 "role": "user",
                 "content": json_dumps({
-                    "observation": {"tool_call": action, "tool_result": result},
+                    "observation": {"tool_call": {"tool": action.tool, "input": action.input}, "tool_result": result},
                     "instruction": "Use this observation to choose the next tool action or final. If tool_result.ok is false, correct the error if possible.",
                 }),
             })

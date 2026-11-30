@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Evaluate standard V7 completion-critic judgment with a real model."""
+"""Evaluate the standard agent's completion-critic judgment with a real model."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 GATEWAY_ROOT = ROOT.parent / "waymark-gateway"
-DEFAULT_SOURCE = ROOT / "examples/scripts/standard_attempt_agent.stone"
+DEFAULT_SOURCE = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 DEFAULT_SMOKE = (
     GATEWAY_ROOT / "host/runner/smoke_waymark_libos_gateway_model_call.py"
 )
@@ -161,6 +161,7 @@ candidate = {
     ),
 }
 critique = standard_completion_critique(
+    model,
     candidate,
     session,
     state,
@@ -168,7 +169,7 @@ critique = standard_completion_critique(
 )
 standard_record_completion_audit(
     critique,
-    "verified" if critique.approved else "pending",
+    "verified" if critique["approved"] else "pending",
 )
 emit({"answer": "critic-canary", "critique": critique})
 '''.lstrip()

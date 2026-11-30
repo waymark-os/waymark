@@ -17,7 +17,7 @@ import eval_stone_agent_authorship as base
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = ROOT.parent
 GATEWAY_ROOT = SANDBOX / "waymark-gateway"
-DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent.stone"
+DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 DEFAULT_SMOKE = GATEWAY_ROOT / "host/runner/smoke_waymark_libos_gateway_model_call.py"
 EXPECTED_ANSWER = "tests-pass"
 VISIBLE_TEST_COMMAND = "python3 /app/test_solution.py"
@@ -101,7 +101,7 @@ Write only the specialization suffix:
    dispatcher, your verifier passed directly as a named function, and standard
    progress, then emit the result.
 7. Do not embed an expected implementation or output. Do not redefine the
-   library. Do not call model_call, model_infer, context, attempt, file-write,
+   library. Do not call model_call, model.ask, context, attempt, file-write,
    or other resource operations directly. The verifier's one bounded run is
    the only direct resource effect.
 8. Include no Markdown fence. The source must be admitted Stone, not Python.
@@ -114,7 +114,7 @@ checkpoint branch. Your visible verifier is early feedback, not the authority.
 def source_features(source: str) -> dict[str, bool]:
     forbidden = (
         "model_call(",
-        "model_infer(",
+        "model.ask(",
         "context_write(",
         "context_read(",
         "attempt_",
@@ -408,7 +408,7 @@ def positive_gate(
         if not isinstance(report.get("verifier_transition_id"), str):
             violations.append("verifier transition id is missing")
         control = report.get("_control")
-        if not isinstance(control, dict) or control.get("name") != "stone.standard_action_v14":
+        if not isinstance(control, dict) or control.get("name") != "stone.standard_action_v15":
             violations.append("standard control provenance is missing")
     counts = metrics.get("operation_counts", {})
     model_calls = counts.get("attempt.rpc.model.call", 0)

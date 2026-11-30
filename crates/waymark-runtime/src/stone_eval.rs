@@ -112,9 +112,6 @@ use crate::stone_helpers::{
     stone_run_event_from_record, stone_run_event_value, StoneHelperHandlerKind, StoneHelperHook,
     StoneHelperRegistry, StoneRunEvent,
 };
-use crate::stone_json_schema::{
-    validate_instance as validate_json_schema_instance, validate_schema_definition, ValidationIssue,
-};
 use crate::stone_vm::{
     match_hot_jsonl_aggregation_body, match_outer_jsonl_file_loop_body, try_lower_generic_loop,
     try_lower_hot_loop, ConstId, GenericLoopIter, GenericLoopOp, GenericLoopPlan, HotLoopIter,
@@ -4069,7 +4066,6 @@ impl Evaluator<'_> {
             "workflow_main" => self.eval_workflow_main_call(call),
             "stage_output" => self.eval_stage_output_call(call),
             "model_call" => self.eval_model_call_call(call),
-            "model_infer" => self.eval_model_infer_call(call),
             "context_write" => self.eval_context_write_call(call),
             "context_read" => self.eval_context_read_call(call),
             "context_project" => self.eval_context_project_call(call),
@@ -10009,189 +10005,6 @@ impl Evaluator<'_> {
         let meter = self.state.budget.root();
         self.execute_model_request(request, &hooks, &meter)
             .map(RuntimeValue::Nu)
-    }
-
-    fn eval_model_infer_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
-        const MAX_RETRIES: i64 = 4;
-        const MAX_SCHEMA_BYTES: usize = 64 * 1024;
-        const MAX_REPAIR_PROMPT_BYTES: usize = 4096;
-        const MAX_SCHEMA_PROMPT_BYTES: usize = 4096;
-        const MAX_REPAIR_CONTENT_CHARS: usize = 32 * 1024;
-
-        if self.state.active_transition_hook {
-            return Err(transition_hook_error(
-                "model_infer",
-                "model_infer() cannot be called from a transition hook",
-            ));
-        }
-        let (positional, named, hooks) = self.eval_call_values_with_transition_hooks(call)?;
-        let [messages, schema] = positional.as_slice() else {
-            return Err(model_infer_input_error(
-                "model_infer() requires exactly two positional arguments: messages and schema",
-            ));
-        };
-        if !matches!(schema, Value::Record { .. }) {
-            return Err(model_infer_input_error(format!(
-                "model_infer schema must be a record, got {}",
-                crate::stone_builtins::value_type_name(&schema)
-            )));
-        }
-        let schema = nu_to_json_value(schema);
-        let schema_bytes = serde_json::to_vec(&schema).map_err(|error| {
-            model_infer_input_error(format!("model_infer schema is not JSON-encodable: {error}"))
-        })?;
-        if schema_bytes.len() > MAX_SCHEMA_BYTES {
-            return Err(model_infer_input_error(format!(
-                "model_infer schema exceeds the {MAX_SCHEMA_BYTES}-byte limit"
-            )));
-        }
-        validate_schema_definition(&schema).map_err(model_infer_input_error)?;
-
-        let mut retries = 0_i64;
-        let mut repair_prompt = String::new();
-        let mut schema_prompt = String::new();
-        let mut model_options = Vec::new();
-        let mut seen = HashSet::new();
-        for (name, value) in named {
-            if !seen.insert(name.clone()) {
-                return Err(model_infer_input_error(format!(
-                    "duplicate model_infer keyword argument `{name}`"
-                )));
-            }
-            match name.as_str() {
-                "retries" => {
-                    retries = match value {
-                        Value::Int { val, .. } if (0..=MAX_RETRIES).contains(&val) => val,
-                        Value::Int { val, .. } => {
-                            return Err(model_infer_input_error(format!(
-                                "model_infer retries must be between 0 and {MAX_RETRIES}, got {val}"
-                            )));
-                        }
-                        other => {
-                            return Err(model_infer_input_error(format!(
-                                "model_infer retries must be an integer, got {}",
-                                crate::stone_builtins::value_type_name(&other)
-                            )));
-                        }
-                    };
-                }
-                "repair_prompt" => {
-                    repair_prompt = value_to_string(&value, "model_infer repair_prompt")
-                        .map_err(|error| model_infer_input_error(error.to_string()))?;
-                    if repair_prompt.len() > MAX_REPAIR_PROMPT_BYTES {
-                        return Err(model_infer_input_error(format!(
-                            "model_infer repair_prompt exceeds the {MAX_REPAIR_PROMPT_BYTES}-byte limit"
-                        )));
-                    }
-                }
-                "schema_prompt" => {
-                    schema_prompt = value_to_string(&value, "model_infer schema_prompt")
-                        .map_err(|error| model_infer_input_error(error.to_string()))?;
-                    if schema_prompt.len() > MAX_SCHEMA_PROMPT_BYTES {
-                        return Err(model_infer_input_error(format!(
-                            "model_infer schema_prompt exceeds the {MAX_SCHEMA_PROMPT_BYTES}-byte limit"
-                        )));
-                    }
-                }
-                "response_format" => {
-                    return Err(model_infer_input_error(
-                        "model_infer owns response_format; remove the explicit response_format argument",
-                    ));
-                }
-                _ => model_options.push((name, value)),
-            }
-        }
-
-        let mut request = model_request_from_values(messages, model_options, "model_infer", false)?;
-        let schema_instruction = model_infer_schema_instruction(&schema_bytes, &schema_prompt);
-        let message_values = request
-            .get_mut("messages")
-            .and_then(JsonValue::as_array_mut)
-            .expect("model request builder always supplies messages");
-        let insertion = message_values
-            .iter()
-            .take_while(|message| message.get("role").and_then(JsonValue::as_str) == Some("system"))
-            .count();
-        message_values.insert(
-            insertion,
-            json!({"role": "system", "content": schema_instruction}),
-        );
-        request.insert(
-            "response_format".to_string(),
-            json!({"type": "json_object"}),
-        );
-
-        let mut failures = Vec::new();
-        let mut aggregate_usage = ModelUsage::default();
-        let meter = self.state.budget.root();
-        for attempt in 0..=retries {
-            let response = self.execute_model_request(request.clone(), &hooks, &meter)?;
-            aggregate_usage.add_response(&response);
-            let content = model_response_content(&response)?;
-            let parsed = serde_json::from_str::<JsonValue>(&content);
-            let (value, issues) = match parsed {
-                Ok(value) => {
-                    let issues = validate_json_schema_instance(&schema, &value);
-                    (Some(value), issues)
-                }
-                Err(error) => (
-                    None,
-                    vec![ValidationIssue {
-                        path: "$".to_string(),
-                        keyword: "json".to_string(),
-                        message: bounded_text(&error.to_string(), 256),
-                    }],
-                ),
-            };
-
-            if let Some(value) = value.filter(|_| issues.is_empty()) {
-                let result = json!({
-                    "value": value,
-                    "response": nu_to_json_value(&response),
-                    "validation_attempts": attempt + 1,
-                    "errors": failures,
-                    "usage": aggregate_usage.to_json(),
-                });
-                return Ok(RuntimeValue::Nu(json_to_nu_value(result, Span::unknown())));
-            }
-
-            let issue_values = issues
-                .iter()
-                .map(ValidationIssue::to_json)
-                .collect::<Vec<_>>();
-            let repair_message =
-                model_infer_repair_message(&repair_prompt, attempt + 1, &issue_values);
-            failures.push(json!({
-                "attempt": attempt + 1,
-                "errors": issue_values,
-                "response_excerpt": bounded_text(&content, 2_048),
-                "repair_prompt": repair_message,
-            }));
-            if attempt == retries {
-                let detail = serde_json::to_string(&json!({
-                    "validation_attempts": attempt + 1,
-                    "errors": failures,
-                    "usage": aggregate_usage.to_json(),
-                }))
-                .unwrap_or_else(|_| "validation failure details unavailable".to_string());
-                return Err(model_infer_validation_error(format!(
-                    "model output failed validation after {} attempt(s): {}",
-                    attempt + 1,
-                    bounded_text(&detail, 4096)
-                )));
-            }
-
-            let messages = request
-                .get_mut("messages")
-                .and_then(JsonValue::as_array_mut)
-                .expect("model request builder always supplies messages");
-            messages.push(json!({
-                "role": "assistant",
-                "content": echoed_reply(&content, MAX_REPAIR_CONTENT_CHARS),
-            }));
-            messages.push(json!({"role": "user", "content": repair_message}));
-        }
-        unreachable!("bounded inference loop always returns")
     }
 
     /// `model.ask(prompt, output=T, system=..., retries=..., hooks=...)`.
@@ -16750,7 +16563,6 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "provenance",
     "min",
     "model_call",
-    "model_infer",
     "context_write",
     "context_read",
     "context_project",
@@ -21725,68 +21537,18 @@ fn model_message_values_for(
     Ok(message_values)
 }
 
-#[derive(Default)]
-struct ModelUsage {
-    input_tokens: u64,
-    cached_input_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
-}
-
-impl ModelUsage {
-    fn add_response(&mut self, response: &Value) {
-        let response = nu_to_json_value(response);
-        let Some(usage) = response.get("usage") else {
-            return;
-        };
-        self.input_tokens = self.input_tokens.saturating_add(
-            usage
-                .get("input_tokens")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-        );
-        self.cached_input_tokens = self.cached_input_tokens.saturating_add(
-            usage
-                .get("cached_input_tokens")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-        );
-        self.output_tokens = self.output_tokens.saturating_add(
-            usage
-                .get("output_tokens")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-        );
-        self.total_tokens = self.total_tokens.saturating_add(
-            usage
-                .get("total_tokens")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-        );
-    }
-
-    fn to_json(&self) -> JsonValue {
-        json!({
-            "input_tokens": self.input_tokens,
-            "cached_input_tokens": self.cached_input_tokens,
-            "output_tokens": self.output_tokens,
-            "total_tokens": self.total_tokens,
-        })
-    }
-}
-
 fn model_response_content(response: &Value) -> Result<String, ShellError> {
     let Value::Record { val, .. } = response else {
-        return Err(model_infer_validation_error(format!(
+        return Err(model_response_error(format!(
             "model response must be a record, got {}",
             crate::stone_builtins::value_type_name(&response)
         )));
     };
     let content = val.get("content").ok_or_else(|| {
-        model_infer_validation_error("model response does not contain string content")
+        model_response_error("model response does not contain string content")
     })?;
-    value_to_string(content, "model_infer response content")
-        .map_err(|error| model_infer_validation_error(error.to_string()))
+    value_to_string(content, "model response content")
+        .map_err(|error| model_response_error(error.to_string()))
 }
 
 /// A path the program wrote, as the file table keys it: absolute. Through
@@ -21954,32 +21716,6 @@ fn echoed_reply(content: &str, max_chars: usize) -> String {
     } else {
         bounded_text(content, max_chars)
     }
-}
-
-fn model_infer_repair_message(repair_prompt: &str, attempt: i64, issues: &[JsonValue]) -> String {
-    let prefix = if repair_prompt.trim().is_empty() {
-        "Your previous response failed JSON Schema validation. Correct it."
-    } else {
-        repair_prompt.trim()
-    };
-    let encoded =
-        serde_json::to_string(issues).unwrap_or_else(|_| "validation details unavailable".into());
-    format!(
-        "{prefix}\nValidation attempt {attempt} errors: {encoded}\nReturn only one corrected JSON object matching the declared schema."
-    )
-}
-
-fn model_infer_schema_instruction(schema_bytes: &[u8], schema_prompt: &str) -> String {
-    let schema_prompt = schema_prompt.trim();
-    if schema_prompt.is_empty() {
-        return format!(
-            "Return exactly one JSON object matching this JSON Schema. Do not add prose or Markdown.\nJSON Schema:\n{}",
-            String::from_utf8_lossy(schema_bytes)
-        );
-    }
-    format!(
-        "Return exactly one JSON object. Do not add prose or Markdown.\nOutput contract:\n{schema_prompt}"
-    )
 }
 
 /// The `TestRun` record for one `run_tests()` call.
@@ -22242,11 +21978,8 @@ fn bounded_tail_text(text: &str, max_chars: usize) -> String {
     value
 }
 
-fn model_input_error(operation: &str, message: impl Into<String>) -> ShellError {
-    match operation {
-        "model_infer" => model_infer_input_error(message),
-        _ => model_call_input_error(message),
-    }
+fn model_input_error(_operation: &str, message: impl Into<String>) -> ShellError {
+    model_call_input_error(message)
 }
 
 fn model_call_input_error(message: impl Into<String>) -> ShellError {
@@ -22259,19 +21992,9 @@ fn model_call_input_error(message: impl Into<String>) -> ShellError {
     )
 }
 
-fn model_infer_input_error(message: impl Into<String>) -> ShellError {
+fn model_response_error(message: impl Into<String>) -> ShellError {
     ShellError::Generic(
-        GenericError::new_internal("Stone model_infer error", message.into())
-            .with_code("model_infer_invalid_request")
-            .with_help(
-                "Use help(\"model_infer\"); supply a supported strict schema and bounded inference options.",
-            ),
-    )
-}
-
-fn model_infer_validation_error(message: impl Into<String>) -> ShellError {
-    ShellError::Generic(
-        GenericError::new_internal("Stone model_infer validation error", message.into())
+        GenericError::new_internal("Stone model response error", message.into())
             .with_code("model_schema_validation_failed")
             .with_help(
                 "Inspect the separately traced model calls and validation summaries; revise the prompt, schema, or explicit retry policy.",
@@ -22524,7 +22247,7 @@ fn agent_session_value_at(
             "run_terminate",
         ]),
     );
-    tools.push("model", names(&["model_call", "model_infer"]));
+    tools.push("model", names(&["model_call"]));
     tools.push(
         "context",
         names(&[
@@ -27036,10 +26759,6 @@ emit({
             .as_array()
             .unwrap()
             .contains(&json_value!("model_call")));
-        assert!(session["tools"]["model"]
-            .as_array()
-            .unwrap()
-            .contains(&json_value!("model_infer")));
         assert!(session["tools"]["context"]
             .as_array()
             .unwrap()
@@ -27174,92 +26893,6 @@ emit({
             cleanup_dir(&root);
         }
         Ok(())
-    }
-
-    #[test]
-    fn model_infer_help_exposes_bounded_validation_and_repair() -> Result<(), ShellError> {
-        let (engine_state, mut stack, root) = test_engine("model-infer-help")?;
-        let program = lower_source(
-            r#"topic = help("model_infer")
-emit({
-    "found": topic.found,
-    "has_schema": "schema: record" in topic.signature,
-    "separate_calls": "separately traced model_call" in topic.use_when,
-    "bounded": "capped at four" in topic.avoid[2],
-    "not_truth": "not factual correctness" in topic.avoid[3],
-    "compact_prompt": "schema_prompt" in topic.signature,
-})
-"#,
-        )?;
-        let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
-        assert_eq!(
-            json::pipeline_to_json_value(output, Span::unknown())?,
-            json_value!({
-                "found": true,
-                "has_schema": true,
-                "separate_calls": true,
-                "bounded": true,
-                "not_truth": true,
-                "compact_prompt": true,
-            })
-        );
-        cleanup_dir(&root);
-        Ok(())
-    }
-
-    #[test]
-    fn model_infer_rejects_invalid_schema_and_options_before_rpc() -> Result<(), ShellError> {
-        let cases = [
-            (
-                r#"model_infer([{"role": "user", "content": "ready?"}], [])"#,
-                "schema must be a record",
-            ),
-            (
-                r#"model_infer([{"role": "user", "content": "ready?"}], {"type": "string", "pattern": "yes"})"#,
-                "unsupported JSON Schema keyword",
-            ),
-            (
-                r#"model_infer([{"role": "user", "content": "ready?"}], {"type": "object"}, retries=5)"#,
-                "retries must be between 0 and 4",
-            ),
-            (
-                r#"model_infer([{"role": "user", "content": "ready?"}], {"type": "object"}, response_format={"type": "json_object"})"#,
-                "owns response_format",
-            ),
-            (
-                r#"model_infer([{"role": "user", "content": "ready?"}], {"type": "object"}, schema_prompt=42)"#,
-                "schema_prompt",
-            ),
-        ];
-
-        for (index, (source, expected)) in cases.into_iter().enumerate() {
-            let (engine_state, mut stack, root) =
-                test_engine(&format!("model-infer-invalid-{index}"))?;
-            let program = lower_source(source)?;
-            let error = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())
-                .expect_err("invalid model_infer should fail before Gateway access");
-            let text = format!("{error:?}");
-            assert!(text.contains("model_infer_invalid_request"), "{text}");
-            assert!(text.contains(expected), "expected {expected:?} in {text}");
-            cleanup_dir(&root);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn model_infer_schema_prompt_preserves_default_and_allows_compact_guidance() {
-        let schema = br#"{"type":"object","properties":{"ready":{"type":"boolean"}}}"#;
-        let default = super::model_infer_schema_instruction(schema, "");
-        assert!(default.contains("JSON Schema:"));
-        assert!(default.contains(String::from_utf8_lossy(schema).as_ref()));
-
-        let compact =
-            super::model_infer_schema_instruction(schema, "  {ready:boolean}; no extras  ");
-        assert_eq!(
-            compact,
-            "Return exactly one JSON object. Do not add prose or Markdown.\nOutput contract:\n{ready:boolean}; no extras"
-        );
-        assert!(!compact.contains("\"properties\""));
     }
 
     #[test]
@@ -29033,7 +28666,7 @@ typed_decision = StageStep(
     decision_fields=["source_layout", "toolchain"],
     outcome=None,
 )
-typed_schema = stage_agent_action_schema(typed_decision)
+typed_rules = stage_agent_action_rules(typed_decision)
 resolved_decision = StageStep(
     attempt=2,
     max_actions=4,
@@ -29068,7 +28701,7 @@ resolved_decision = StageStep(
         "kind": "read",
     },
 )
-resolved_schema = stage_agent_action_schema(StageStep(
+resolved_rules = stage_agent_action_rules(StageStep(
     attempt=4,
     max_actions=4,
     contracts=["decision_recorded"],
@@ -29078,8 +28711,8 @@ resolved_schema = stage_agent_action_schema(StageStep(
     probes=resolved_decision.probes,
     outcome=resolved_decision.outcome,
 ))
-resolved_tool_schema = stage_agent_action_schema(resolved_decision)
-resolved_initial_schema = stage_agent_action_schema(StageStep(
+resolved_tool_rules = stage_agent_action_rules(resolved_decision)
+resolved_initial_rules = stage_agent_action_rules(StageStep(
     attempt=1,
     max_actions=4,
     contracts=["decision_recorded"],
@@ -29087,7 +28720,7 @@ resolved_initial_schema = stage_agent_action_schema(StageStep(
     resolved_decision_fields=["source_layout", "toolchain", "runtime_contract"],
     outcome=None,
 ))
-refinement_schema = stage_agent_action_schema(StageStep(
+refinement_rules = stage_agent_action_rules(StageStep(
     attempt=3,
     max_actions=5,
     contracts=["decision_recorded"],
@@ -29113,7 +28746,7 @@ budget_assistance = stage_agent_budget_assistance(
     ["source_layout", "toolchain", "interface_contract", "runtime_contract", "deployment_policy"],
     [],
 )
-capability_schema = stage_agent_action_schema(StageStep(
+capability_rules = stage_agent_action_rules(StageStep(
     attempt=1,
     max_actions=3,
     contracts=["decision_recorded"],
@@ -29132,7 +28765,13 @@ capability_schema = stage_agent_action_schema(StageStep(
     },
     outcome=None,
 ))
-capability_action = capability_schema["properties"]["actions"]["items"]["oneOf"][6]
+def one(action):
+    return StageTurn(actions=[action])
+probe_without_field = one(StageRead(tool="read", input=StageReadInput(path="Makefile")))
+probe_resolving = one(StageRead(tool="read", input=StageReadInput(path="Makefile"), for_field="toolchain", resolves={"toolchain": "use cc"}))
+plain_decision = one(StageDecide(tool="decide", input=StageAnswer(answer="ok", findings={"source_layout": "src"})))
+string_findings = one(StageDecide(tool="decide", input=StageAnswer(answer="ok", findings={"source_layout": "a", "toolchain": "b", "runtime_contract": "c"})))
+ensure = one(StageEnsureCommand(tool="ensure_command", input=StageEnsureCommandInput(command="fixture-command"), for_field="toolchain"))
 emit({
     "summary_stdout": summary["stdout"],
     "summary_stderr": summary["stderr"],
@@ -29142,36 +28781,34 @@ emit({
     "history_stdout": history["stdout"],
     "history_stderr": history["stderr"],
     "failed_gate_mode": stage_agent_mode(failed_gate),
-    "failed_gate_choices": len(stage_agent_action_schema(failed_gate)["properties"]["actions"]["items"]["oneOf"]),
+    "failed_gate_choices": len(stage_agent_action_rules(failed_gate)["tools"]),
     "diagnostic_mode": stage_agent_mode(diagnostic),
-    "diagnostic_choices": len(stage_agent_action_schema(diagnostic)["properties"]["actions"]["items"]["oneOf"]),
+    "diagnostic_choices": len(stage_agent_action_rules(diagnostic)["tools"]),
     "linux_failed_gate_mode": stage_agent_mode(linux_failed_gate),
     "decision_mode": stage_agent_mode(decision),
-    "decision_choices": len(stage_agent_action_schema(decision)["properties"]["actions"]["items"]["oneOf"]),
-    "typed_decision_required": typed_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["input"]["required"],
-    "typed_finding_required": typed_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["input"]["properties"]["findings"]["required"],
+    "decision_choices": len(stage_agent_action_rules(decision)["tools"]),
+    "typed_findings": [typed_rules["findings_mode"], typed_rules["finding_fields"]],
+    "typed_missing_finding": stage_agent_check_turn(typed_rules, plain_decision),
     "resolved_mode": stage_agent_mode(resolved_decision),
-    "resolved_choices": len(stage_agent_action_schema(resolved_decision)["properties"]["actions"]["items"]["oneOf"]),
-    "resolved_decision_required": resolved_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["input"]["required"],
-    "resolved_finding_required": resolved_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["input"]["properties"]["findings"]["properties"]["toolchain"]["required"],
-    "resolved_state_enum": resolved_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["input"]["properties"]["findings"]["properties"]["toolchain"]["properties"]["state"]["enum"],
-    "resolved_resolution_type": resolved_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["resolves"]["properties"]["toolchain"]["type"],
-    "resolved_unknown_type": resolved_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["unknown"]["properties"]["toolchain"]["type"],
-    "tool_resolution_type": resolved_tool_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["resolves"]["properties"]["toolchain"]["type"],
-    "tool_required": resolved_tool_schema["properties"]["actions"]["items"]["oneOf"][0]["required"],
-    "tool_probe_targets": resolved_tool_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["for_field"]["enum"],
-    "initial_resolves": get(resolved_initial_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"], "resolves", None),
-    "refinement_choices": len(refinement_schema["properties"]["actions"]["items"]["oneOf"]),
-    "refinement_targets": refinement_schema["properties"]["actions"]["items"]["oneOf"][0]["properties"]["for_field"]["enum"],
+    "resolved_choices": len(resolved_tool_rules["tools"]),
+    "resolved_findings_mode": resolved_rules["findings_mode"],
+    "resolved_string_findings": stage_agent_check_turn(resolved_rules, string_findings),
+    "resolved_resolvable": resolved_rules["resolvable"],
+    "resolved_unknown_fields": resolved_rules["unknown_fields"],
+    "tool_probe_targets": resolved_tool_rules["probe_targets"],
+    "tool_without_field": stage_agent_check_turn(resolved_tool_rules, probe_without_field),
+    "tool_resolving": stage_agent_check_turn(resolved_tool_rules, probe_resolving),
+    "initial_resolving": stage_agent_check_turn(resolved_initial_rules, probe_resolving),
+    "refinement_choices": len(refinement_rules["tools"]),
+    "refinement_targets": refinement_rules["probe_targets"],
     "fair_refinement_focus": fair_refinement_focus,
     "budget_pressure": budget_assistance["pressure"],
     "budget_slack": budget_assistance["refinement_slack"],
     "budget_warning": budget_assistance["warning"],
-    "capability_choices": len(capability_schema["properties"]["actions"]["items"]["oneOf"]),
-    "capability_tool": capability_action["properties"]["tool"]["const"],
-    "capability_targets": capability_action["properties"]["for_field"]["enum"],
-    "capability_input_required": capability_action["properties"]["input"]["required"],
-    "provision_required": capability_action["properties"]["input"]["properties"]["provision"]["required"],
+    "capability_choices": len(capability_rules["tools"]),
+    "capability_tool": capability_rules["tools"][6],
+    "capability_targets": capability_rules["capability_targets"],
+    "capability_ensure": stage_agent_check_turn(capability_rules, ensure),
 })
 "#,
         );
@@ -29194,19 +28831,22 @@ emit({
                 "linux_failed_gate_mode": "diagnose_or_repair",
                 "decision_mode": "decision_required",
                 "decision_choices": 3,
-                "typed_decision_required": ["answer", "findings"],
-                "typed_finding_required": ["source_layout", "toolchain"],
+                "typed_findings": ["plain", ["source_layout", "toolchain"]],
+                "typed_missing_finding": ["findings is missing `toolchain`"],
                 "resolved_mode": "resolve_findings",
                 "resolved_choices": 6,
-                "resolved_decision_required": ["answer"],
-                "resolved_finding_required": ["state", "value", "basis"],
-                "resolved_state_enum": ["resolved", "unknown"],
-                "resolved_resolution_type": "string",
-                "resolved_unknown_type": "string",
-                "tool_resolution_type": "string",
-                "tool_required": ["tool", "input", "for_field"],
+                "resolved_findings_mode": "resolved",
+                "resolved_string_findings": [
+                    "findings[source_layout] must be {state, value, basis}",
+                    "findings[toolchain] must be {state, value, basis}",
+                    "findings[runtime_contract] must be {state, value, basis}",
+                ],
+                "resolved_resolvable": ["toolchain"],
+                "resolved_unknown_fields": ["toolchain", "runtime_contract"],
                 "tool_probe_targets": ["toolchain", "runtime_contract"],
-                "initial_resolves": null,
+                "tool_without_field": ["this probe must name the unresolved field it serves: for_field, one of [\"toolchain\",\"runtime_contract\"]"],
+                "tool_resolving": [],
+                "initial_resolving": ["resolves is only allowed for a field with a retained probe observation; none is observed yet, so remove it"],
                 "refinement_choices": 9,
                 "refinement_targets": ["toolchain", "runtime_contract"],
                 "fair_refinement_focus": "interface_contract",
@@ -29216,8 +28856,7 @@ emit({
                 "capability_choices": 7,
                 "capability_tool": "ensure_command",
                 "capability_targets": ["toolchain"],
-                "capability_input_required": ["command"],
-                "provision_required": ["argv"],
+                "capability_ensure": [],
             })
         );
         cleanup_dir(&root);

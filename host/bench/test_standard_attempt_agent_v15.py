@@ -4,8 +4,12 @@
 V15 is V14 with the hand-written JSON Schemas replaced by record classes,
 the option parser replaced by a range table, model_infer replaced by
 model.ask, and model-call arithmetic replaced by model.limit/remaining.
-These tests pin that shape and check that option parsing is unchanged;
-host/bench/eval_standard_agent_parity.py compares whole attempts.
+These tests pin that shape and check that option parsing is unchanged.
+V14 (examples/scripts/standard_attempt_agent.stone) was retired with
+model_infer; the expected option values below are V14's outputs for the
+same inputs, captured before it was removed, so they still pin "unchanged".
+host/bench/eval_standard_agent_parity.py compared whole attempts (V15
+matched V14 on 12 scripted attempts).
 """
 
 from __future__ import annotations
@@ -18,9 +22,44 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-V14 = ROOT / "examples/scripts/standard_attempt_agent.stone"
 V15 = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 WAYMARK = ROOT / "target/debug/waymark"
+
+# standard_agent_options(None) and standard_agent_options({}) in V14 and V15.
+DEFAULT_OPTIONS = {
+    "action_memory_projection_tokens": 512,
+    "action_memory_required_keys": [],
+    "completion_critique": True,
+    "critic_max_output_tokens": 768,
+    "finalization_window": 6,
+    "initial_action_memory_required_keys": [],
+    "max_action_context_characters": 32768,
+    "max_actions": 0,
+    "max_active_runs": 4,
+    "max_completion_critiques": 2,
+    "max_evidence_characters": 2048,
+    "max_evidence_items": 8,
+    "max_messages": 12,
+    "max_model_calls": 0,
+    "max_observation_characters": 4096,
+    "max_observation_field_characters": 1536,
+    "max_output_tokens": 512,
+    "max_read_bytes": 16384,
+    "max_requirement_characters": 8192,
+    "max_rounds": 0,
+    "max_stagnant_actions": 3,
+    "max_stderr_bytes": 8192,
+    "max_stdout_bytes": 16384,
+    "max_task_context_characters": 6144,
+    "proactive_completion_checkpoint": True,
+    "repair_retries": 1,
+    "report_partial_on_limit": False,
+    "run_cleanup_wait_attempts": 6,
+    "run_cleanup_wait_ms": 5000,
+    "run_complete_timeout_ms": 900000,
+    "run_wait_ms": 30000,
+    "tool_timeout_ms": 60000,
+}
 
 
 def library(path: Path) -> str:
@@ -77,7 +116,7 @@ class StandardAttemptAgentV15Tests(unittest.TestCase):
             "Gateway task context is not active in this Stone runtime",
         )
 
-    def test_options_match_v14_for_the_same_task_input(self) -> None:
+    def test_options_match_v14_values_for_the_same_task_input(self) -> None:
         if not WAYMARK.is_file():
             self.skipTest(f"Waymark binary not built: {WAYMARK}")
         inputs = [
@@ -94,16 +133,37 @@ class StandardAttemptAgentV15Tests(unittest.TestCase):
         probe = "emit([" + ", ".join(
             f"standard_agent_options({value})" for value in inputs
         ) + "])\n"
-        old = run_stone(library(V14) + probe)
         new = run_stone(library(V15) + probe)
-        self.assertTrue(old["ok"], old)
         self.assertTrue(new["ok"], new)
-        self.assertEqual(new["value"], old["value"])
+        # max_turns sets both max_actions and max_model_calls.
+        expected = [
+            DEFAULT_OPTIONS,
+            DEFAULT_OPTIONS,
+            {
+                **DEFAULT_OPTIONS,
+                "completion_critique": False,
+                "max_actions": 8,
+                "max_model_calls": 8,
+                "max_rounds": 8,
+            },
+            {
+                **DEFAULT_OPTIONS,
+                "action_memory_projection_tokens": 1024,
+                "action_memory_required_keys": ["a", "b"],
+                "max_action_context_characters": 16384,
+                "max_actions": 10000,
+                "max_messages": 4,
+                "max_model_calls": 10000,
+                "repair_retries": 2,
+                "run_complete_timeout_ms": 1800000,
+                "tool_timeout_ms": 1000,
+            },
+        ]
+        self.assertEqual(new["value"], expected)
         too_many = '{"initial_action_memory_required_keys": ["a", "b", "c", "d", "e"]}'
-        for path in (V14, V15):
-            failed = run_stone(library(path) + f"standard_agent_options({too_many})\n")
-            self.assertFalse(failed["ok"])
-            self.assertIn("initial_memory_frontier_too_large", json.dumps(failed))
+        failed = run_stone(library(V15) + f"standard_agent_options({too_many})\n")
+        self.assertFalse(failed["ok"])
+        self.assertIn("initial_memory_frontier_too_large", json.dumps(failed))
 
     def test_action_records_accept_v14_actions_and_reject_bad_fields(self) -> None:
         if not WAYMARK.is_file():

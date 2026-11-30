@@ -7,6 +7,11 @@
 Living design, with implemented slices recorded through 2026-07-30. A surface
 described as proposed or illustrative is not an implemented Stone builtin.
 
+`model_infer`, the typed-inference slice below (a JSON Schema dict checked
+against the answer), was superseded by `model.ask(prompt, output=Type)` on
+2026-11-07 and removed on 2026-11-30; see `STONE_LANGUAGE.md`. The sections
+that use it record the design as it was.
+
 ## Decision
 
 Stone should become the LLM-oriented control language for agent programs by

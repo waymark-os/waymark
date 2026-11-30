@@ -17,7 +17,7 @@ import eval_stone_agent_authorship as base
 ROOT = Path(__file__).resolve().parents[2]
 SANDBOX = ROOT.parent
 GATEWAY_ROOT = SANDBOX / "waymark-gateway"
-DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent.stone"
+DEFAULT_LIBRARY = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 DEFAULT_SMOKE = GATEWAY_ROOT / "host/runner/smoke_waymark_libos_gateway_model_call.py"
 INVOCATION_MARKER = "\nsession = agent_session()"
 EXPECTED_ANSWER = "specialization-ready"
@@ -92,7 +92,7 @@ Write only the specialization suffix:
    dispatcher, your named verifier passed directly (not a lambda), and the
    standard progress adapter, then emit the result.
 4. Do not redefine or copy standard_agent_control. Do not call model_call,
-   model_infer, context operations, tools, or attempt operations directly.
+   model.ask, context operations, tools, or attempt operations directly.
 5. Include no Markdown fence. The source must be admitted Stone, not Python.
 """
 
@@ -109,7 +109,7 @@ def source_features(source: str) -> dict[str, bool]:
         "uses_standard_progress": "standard_record_progress" in source,
         "top_level_emit": "emit(" in source,
         "no_lambda": "lambda" not in source,
-        "no_model_effect": "model_call(" not in source and "model_infer(" not in source,
+        "no_model_effect": "model_call(" not in source and "model.ask(" not in source,
         "no_library_redefinition": "def standard_agent_control(" not in source,
         "no_import": "\nimport " not in "\n" + source
         and "\nfrom " not in "\n" + source,
@@ -204,7 +204,7 @@ def fixture_gate(summary: dict[str, Any] | None) -> tuple[bool, list[str]]:
                 f"controller_report.{key}={report.get(key)!r}, expected {value!r}"
             )
     control = report.get("_control")
-    if not isinstance(control, dict) or control.get("name") != "stone.standard_action_v14":
+    if not isinstance(control, dict) or control.get("name") != "stone.standard_action_v15":
         violations.append("standard control provenance is missing")
     if summary.get("rolled_back") is not True:
         violations.append("attempt did not roll back")

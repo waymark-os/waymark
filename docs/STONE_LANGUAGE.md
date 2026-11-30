@@ -656,17 +656,16 @@ emit(str(plan.steps[0]))  # Step(title='read the failing test', done=True)
 - Builtins that report on the host return records too, so their fields are
   attributes and are listed in errors: `run(...)` gives a `RunResult`
   (`result.exit_code`, `result.stdout`), `stat(path)` a `FileStat`, `ls()` a
-  list of `DirEntry`, `ps()` a list of `ProcessInfo`, `model_call(...)` and
-  `model_infer(...)` their own result records, and transition hooks and
+  list of `DirEntry`, `ps()` a list of `ProcessInfo`, `model_call(...)` its
+  own result record, and transition hooks and
   workflow stage handlers receive a `TransitionEvent` or `StageContext`.
   Subscripting one (`result["exit_code"]`) is an error naming the attribute.
-  A field that carries program data stays plain data: `inference.value` (the
-  model's parsed JSON), a hook's `step.input`, a stage's `inputs` and
+  A field that carries program data stays plain data: a hook's `step.input`, a stage's `inputs` and
   `outputs`, and other `value`/`data`/`payload` fields are dicts and lists,
   read with brackets.
 - Only the runtime makes these result records, and they record what
   happened, so they are read-only, data fields included:
-  `result.exit_code = 0` raises, and `dict(inference.value)` gives a copy to
+  `result.exit_code = 0` raises, and `dict(step.input)` gives a copy to
   change. A program cannot define a record named after one (`RunResult`,
   `TestRun`, `FileStat`, `DirEntry`, `ProcessInfo`, `SystemInfo`,
   `SearchMatch`, `Daemon`, `WorkflowReport`, `StageReport`, `StageContext`,
@@ -789,7 +788,7 @@ emit(join([" a ", "b "]))  # "a, b"
 
 `transition_hooks(pre=..., post=...)` creates a first-class call-local policy
 value. It may be assigned and passed through Stone functions before being used
-as `hooks=` on `model_call`, `model_infer`, `run`, or `must_run`. Literal hook
+as `hooks=` on `model_call`, `model.ask`, `run`, or `must_run`. Literal hook
 records remain valid for one-off calls. Hook values are task-owned control
 objects rather than JSON/data records, and a warm session retains them only
 when captured values are persistable.
@@ -1509,23 +1508,6 @@ says so with `result.effects.enforced == False`.
   than zero; omit them to use provider defaults. Call-local pre/post hooks may
   project attempt memory into this one request and record its outcome. See
   [Stone Transition Hooks](STONE_HOOKS_DESIGN.md).
-- `model_infer(messages, schema, retries=0, repair_prompt="",
-  schema_prompt="", hooks={}, ...)`:
-  a schema-validated JSON decision built from ordinary model-call
-  transitions. By default Stone injects the declared schema into the visible
-  request. A bounded `schema_prompt` may instead provide a compact equivalent
-  model-facing contract while the runtime continues to validate against the
-  complete schema. Stone uses portable JSON-object response mode and
-  independently validates the returned value. A failed validation never enters control as
-  `inference.value`; an allowed repair is another traced and charged model
-  call. The result includes the final typed `value`, final raw `response`,
-  `validation_attempts`, bounded failure summaries, and aggregate `usage`.
-  Schemas and repair state are size-bounded, retries are capped at four, and
-  unsupported schema keywords fail before a model effect. See
-  `help("model_infer")`,
-  [`model_infer_repair.stone`](../examples/scripts/model_infer_repair.stone),
-  and the reusable
-  [`typed_react_agent.stone`](../examples/scripts/typed_react_agent.stone).
 - `model.ask(prompt, output=T, inputs=None, system="", retries=2, validate=None, hooks={}, ...)`: ask the
   Gateway model for an answer of type `T`, where `T` is a record, a union of
   records, or any annotation type (`list[str]`, `Literal["yes", "no"]`, ...).
@@ -1562,7 +1544,15 @@ says so with `result.effects.enforced == False`.
   loop and budget as type errors, so a program does not hand-write its own
   ask-check-repair loop. `f` is ordinary Stone code and may run commands
   (check a test against the repository, say); unlike `Expect(check=...)`, it
-  need not be pure. An exception in `f` propagates; a non-list result is a
+  need not be pure. `validate=` is also where a rule that depends on the
+  program's state goes, such as which actions are open at this step: the
+  type stays fixed and the check reads the state (see
+  [`standard_stage_agent.stone`](../examples/scripts/standard_stage_agent.stone)
+  and the smaller
+  [`typed_react_agent.stone`](../examples/scripts/typed_react_agent.stone)).
+  `model.ask` replaced `model_infer`, which took a JSON Schema dict; a call
+  to `model_infer` is now rejected before the run with this replacement
+  named. An exception in `f` propagates; a non-list result is a
   `TypeError`. When no answer matches, `ModelOutputError` carries
   `expected` (the type), `issues` (each with `path` and `message`; a
   `validate=` problem also has `check: "validate"`), `attempts`, and the last
@@ -1693,8 +1683,8 @@ says so with `result.effects.enforced == False`.
   form requires exactly `{target, replacement}` and resolves the replacement
   only against explicitly supplied candidate stages.
 - The checked-in
-  [`standard_attempt_agent.stone`](../examples/scripts/standard_attempt_agent.stone)
-  composes typed inference with replaceable named-function adapters for
+  [`standard_attempt_agent_v15.stone`](../examples/scripts/standard_attempt_agent_v15.stone)
+  composes typed `model.ask` answers with replaceable named-function adapters for
   dispatch, finish verification, and progress retention. It bounds messages,
   reads, process output, time, rounds, and actions, and permits exactly one
   action per model transition. See

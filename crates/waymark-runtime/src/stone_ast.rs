@@ -4880,7 +4880,7 @@ workflow task:
         assert!(names.contains(&"stage_agent_dispatch"));
         assert!(names.contains(&"agent_loop"));
         assert_eq!(
-            source.matches("model_infer(").count(),
+            source.matches("model.ask(").count(),
             1,
             "one stage callback must make one visible model decision"
         );

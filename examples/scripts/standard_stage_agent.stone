@@ -17,6 +17,9 @@
 # - replace agent_loop itself to add hooks, critics, or a different policy.
 # Every replacement remains ordinary admitted Stone source.
 
+from pydantic import BaseModel, Field
+from typing import Literal, Optional
+
 def stage_agent_remaining_actions(step):
     if step.max_actions == 0:
         return None
@@ -66,7 +69,157 @@ def stage_agent_least_revised_field(fields, probes):
     return selected
 
 
-def stage_agent_action_schema(step):
+# The model's answer types. model.ask derives the description the model sees
+# from these classes and checks every answer against them. What may be chosen
+# depends on the step (which tools are open now, which fields a probe may
+# name), so stage_agent_action_rules states that as data and
+# stage_agent_check_turn checks it as model.ask's validate=; a refused answer
+# goes back to the model with the problems named.
+
+class StageReadInput(BaseModel):
+    path: str = Field(min_length=1)
+    max_bytes: Optional[int] = Field(None, ge=1, le=65536)
+    offset: Optional[int] = Field(None, ge=0)
+    tail_bytes: Optional[int] = Field(None, ge=1, le=65536)
+    start_line: Optional[int] = Field(None, ge=1)
+    end_line: Optional[int] = Field(None, ge=1)
+
+
+class StageFindInput(BaseModel):
+    path: str = Field(min_length=1)
+    name_glob: str = Field(min_length=1)
+    type: Optional[Literal["file", "dir", "any"]] = None
+    max_depth: Optional[int] = Field(None, ge=0, le=64)
+
+
+class StageSearchInput(BaseModel):
+    path: str = Field(min_length=1)
+    needle: str = Field(min_length=1)
+    regex: Optional[bool] = None
+
+
+class StageWriteInput(BaseModel):
+    path: str = Field(min_length=1)
+    content: str
+
+
+class StageEditInput(BaseModel):
+    path: str = Field(min_length=1)
+    old: str = Field(min_length=1, max_length=16384)
+    new: str = Field(max_length=16384)
+    all: Optional[bool] = None
+
+
+class StageCommandInput(BaseModel):
+    argv: list[str] = Field(min_length=1, max_length=64)
+    cwd: Optional[str] = Field(None, min_length=1)
+    stdin: Optional[str] = None
+    timeout_ms: Optional[int] = Field(None, ge=1, le=1800000)
+
+
+class StageEnsureCommandInput(BaseModel):
+    command: str = Field(min_length=1, max_length=256)
+    provision: Optional[StageCommandInput] = None
+
+
+class StageFinding(BaseModel):
+    state: Literal["resolved", "unknown"]
+    value: str = Field(min_length=1, max_length=2048)
+    basis: str = Field(min_length=1, max_length=1024)
+
+
+class StageAnswer(BaseModel):
+    answer: str = Field(min_length=1)
+    findings: Optional[dict[str, StageFinding | str]] = None
+
+
+class StageRead(BaseModel):
+    tool: Literal["read"]
+    input: StageReadInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageFind(BaseModel):
+    tool: Literal["find"]
+    input: StageFindInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageSearch(BaseModel):
+    tool: Literal["search"]
+    input: StageSearchInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageWrite(BaseModel):
+    tool: Literal["write"]
+    input: StageWriteInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageRunLinux(BaseModel):
+    tool: Literal["run_linux"]
+    input: StageCommandInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageRunComplete(BaseModel):
+    tool: Literal["run_complete"]
+    input: StageCommandInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageEnsureCommand(BaseModel):
+    tool: Literal["ensure_command"]
+    input: StageEnsureCommandInput
+    for_field: Optional[str] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageEdit(BaseModel):
+    tool: Literal["edit"]
+    input: StageEditInput
+
+
+class StageDecide(BaseModel):
+    tool: Literal["decide"]
+    input: StageAnswer
+    unknown: Optional[dict[str, str]] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageFinish(BaseModel):
+    tool: Literal["finish"]
+    input: StageAnswer
+    unknown: Optional[dict[str, str]] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+class StageFinal(BaseModel):
+    final: StageAnswer
+    unknown: Optional[dict[str, str]] = None
+    resolves: Optional[dict[str, str]] = None
+
+
+StageAction = StageRead | StageFind | StageSearch | StageWrite | StageRunLinux | StageRunComplete | StageEnsureCommand | StageEdit | StageDecide | StageFinish | StageFinal
+
+
+class StageTurn(BaseModel):
+    actions: list[StageAction] = Field(min_length=1, max_length=1)
+
+
+STAGE_PROBE_TOOLS = ["read", "find", "search", "write", "run_linux", "run_complete"]
+STAGE_ANSWER_TOOLS = ["decide", "finish", "final"]
+
+
+def stage_agent_action_rules(step):
+    """What the next action may be at this step, as data."""
     decision_fields = get(step, "decision_fields", [])
     resolved_decision_fields = get(step, "resolved_decision_fields", [])
     unresolved_decision_fields = []
@@ -93,338 +246,137 @@ def stage_agent_action_schema(step):
         )
         if expected_tool == "ensure_command":
             capability_probe_fields.append(field)
-    can_resolve = len(observed_probe_fields) > 0
     all_unresolved_observed = (
         len(unresolved_decision_fields) > 0
         and len(unobserved_probe_fields) == 0
         and len(insufficient_probe_fields) == 0
     )
-    answer = {
-        "type": "object",
-        "properties": {"answer": {"type": "string", "minLength": 1}},
-        "required": ["answer"],
-        "additionalProperties": False,
-    }
-    if len(resolved_decision_fields) > 0:
-        finding_properties = {}
-        resolution_properties = {}
-        unknown_properties = {}
-        for field in resolved_decision_fields:
-            finding_properties[field] = {
-                "type": "object",
-                "properties": {
-                    "state": {"type": "string", "enum": ["resolved", "unknown"]},
-                    "value": {"type": "string", "minLength": 1, "maxLength": 2048},
-                    "basis": {"type": "string", "minLength": 1, "maxLength": 1024},
-                },
-                "required": ["state", "value", "basis"],
-                "additionalProperties": False,
-            }
-            if field in observed_probe_fields:
-                resolution_properties[field] = {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 2048,
-                }
-            if field in unresolved_decision_fields:
-                unknown_properties[field] = {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 1024,
-                }
-        answer["properties"]["findings"] = {
-            "type": "object",
-            "properties": finding_properties,
-            "required": resolved_decision_fields,
-            "additionalProperties": False,
-        }
-        answer["properties"]["unknown"] = {
-            "type": "object",
-            "properties": unknown_properties,
-            "additionalProperties": False,
-        }
-    elif len(decision_fields) > 0:
-        finding_properties = {}
-        for field in decision_fields:
-            finding_properties[field] = {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2048,
-            }
-        answer["properties"]["findings"] = {
-            "type": "object",
-            "properties": finding_properties,
-            "required": decision_fields,
-            "additionalProperties": False,
-        }
-        answer["required"].append("findings")
-    path = {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "offset": {"type": "integer", "minimum": 0},
-            "tail_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
-            "start_line": {"type": "integer", "minimum": 1},
-            "end_line": {"type": "integer", "minimum": 1},
-        },
-        "required": ["path"],
-        "additionalProperties": False,
-    }
-    find_input = {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "name_glob": {"type": "string", "minLength": 1},
-            "type": {"type": "string", "enum": ["file", "dir", "any"]},
-            "max_depth": {"type": "integer", "minimum": 0, "maximum": 64},
-        },
-        "required": ["path", "name_glob"],
-        "additionalProperties": False,
-    }
-    search_input = {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "needle": {"type": "string", "minLength": 1},
-            "regex": {"type": "boolean"},
-        },
-        "required": ["path", "needle"],
-        "additionalProperties": False,
-    }
-    write = {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "content": {"type": "string"},
-        },
-        "required": ["path", "content"],
-        "additionalProperties": False,
-    }
-    edit_input = {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "minLength": 1},
-            "old": {"type": "string", "minLength": 1, "maxLength": 16384},
-            "new": {"type": "string", "maxLength": 16384},
-            "all": {"type": "boolean"},
-        },
-        "required": ["path", "old", "new"],
-        "additionalProperties": False,
-    }
-    command = {
-        "type": "object",
-        "properties": {
-            "argv": {
-                "type": "array",
-                "items": {"type": "string"},
-                "minItems": 1,
-                "maxItems": 64,
-            },
-            "cwd": {"type": "string", "minLength": 1},
-            "stdin": {"type": "string"},
-            "timeout_ms": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 1800000,
-            },
-        },
-        "required": ["argv"],
-        "additionalProperties": False,
-    }
-    read_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "read"}, "input": path},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    find_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "find"}, "input": find_input},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    search_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "search"}, "input": search_input},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    write_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "write"}, "input": write},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    edit_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "edit"}, "input": edit_input},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    run_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "run_linux"}, "input": command},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    complete_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "run_complete"}, "input": command},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    provision = {
-        "type": "object",
-        "properties": {
-            "argv": command["properties"]["argv"],
-            "cwd": command["properties"]["cwd"],
-            "stdin": command["properties"]["stdin"],
-            "timeout_ms": command["properties"]["timeout_ms"],
-        },
-        "required": ["argv"],
-        "additionalProperties": False,
-    }
-    ensure_command_input = {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "minLength": 1, "maxLength": 256},
-            "provision": provision,
-        },
-        "required": ["command"],
-        "additionalProperties": False,
-    }
-    ensure_command_action = {
-        "type": "object",
-        "properties": {
-            "tool": {"const": "ensure_command"},
-            "input": ensure_command_input,
-        },
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    if len(resolved_decision_fields) > 0:
-        # The schema enforces the semantic boundary (only unresolved fields),
-        # while stage_agent_messages recommends a focus. Do not encode the
-        # advisory acquisition schedule as a hard enum: a model may reasonably
-        # deepen a mechanically observed field before probing every sibling.
-        probe_targets = unresolved_decision_fields
-        probe_field = {"type": "string", "enum": probe_targets}
-        read_action["properties"]["for_field"] = probe_field
-        read_action["required"].append("for_field")
-        find_action["properties"]["for_field"] = probe_field
-        find_action["required"].append("for_field")
-        search_action["properties"]["for_field"] = probe_field
-        search_action["required"].append("for_field")
-        write_action["properties"]["for_field"] = probe_field
-        write_action["required"].append("for_field")
-        run_action["properties"]["for_field"] = probe_field
-        run_action["required"].append("for_field")
-        complete_action["properties"]["for_field"] = probe_field
-        complete_action["required"].append("for_field")
-        if len(capability_probe_fields) > 0:
-            ensure_command_action["properties"]["for_field"] = {
-                "type": "string",
-                "enum": capability_probe_fields,
-            }
-            ensure_command_action["required"].append("for_field")
-    decide_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "decide"}, "input": answer},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    finish_action = {
-        "type": "object",
-        "properties": {"tool": {"const": "finish"}, "input": answer},
-        "required": ["tool", "input"],
-        "additionalProperties": False,
-    }
-    final_action = {
-        "type": "object",
-        "properties": {"final": answer},
-        "required": ["final"],
-        "additionalProperties": False,
-    }
-    if len(resolved_decision_fields) > 0:
-        unknown = {
-            "type": "object",
-            "properties": unknown_properties,
-            "additionalProperties": False,
-        }
-        decide_action["properties"]["unknown"] = unknown
-        finish_action["properties"]["unknown"] = unknown
-        final_action["properties"]["unknown"] = unknown
-        if can_resolve:
-            resolutions = {
-                "type": "object",
-                "properties": resolution_properties,
-                "additionalProperties": False,
-            }
-            read_action["properties"]["resolves"] = resolutions
-            find_action["properties"]["resolves"] = resolutions
-            search_action["properties"]["resolves"] = resolutions
-            write_action["properties"]["resolves"] = resolutions
-            run_action["properties"]["resolves"] = resolutions
-            complete_action["properties"]["resolves"] = resolutions
-            ensure_command_action["properties"]["resolves"] = resolutions
-            decide_action["properties"]["resolves"] = resolutions
-            finish_action["properties"]["resolves"] = resolutions
-            final_action["properties"]["resolves"] = resolutions
-    probes = [
-        read_action,
-        find_action,
-        search_action,
-        write_action,
-        run_action,
-        complete_action,
-    ]
+    probe_tools = list(STAGE_PROBE_TOOLS)
     if len(capability_probe_fields) > 0:
-        probes.append(ensure_command_action)
-    choices = probes + [edit_action]
+        probe_tools.append("ensure_command")
+    tools = probe_tools + ["edit"]
     remaining = stage_agent_remaining_actions(step)
     decision_stage = "decision_recorded" in step.contracts
     mode = stage_agent_mode(step)
     if decision_stage and remaining == 1:
-        choices = [decide_action, finish_action, final_action]
+        tools = list(STAGE_ANSWER_TOOLS)
     elif decision_stage and all_unresolved_observed:
-        choices = probes + [decide_action, finish_action, final_action]
+        tools = probe_tools + STAGE_ANSWER_TOOLS
     elif decision_stage and len(unresolved_decision_fields) > 0:
-        choices = probes
+        tools = probe_tools
     elif decision_stage and len(resolved_decision_fields) > 0:
-        choices = [decide_action, finish_action, final_action]
+        tools = list(STAGE_ANSWER_TOOLS)
     elif decision_stage and mode == "execute_or_repair":
-        choices = [write_action, complete_action, decide_action, finish_action, final_action]
+        tools = ["write", "run_complete"] + STAGE_ANSWER_TOOLS
     elif decision_stage:
-        choices = [
-            read_action,
-            find_action,
-            search_action,
-            write_action,
-            run_action,
-            complete_action,
-            decide_action,
-            finish_action,
-            final_action,
-        ]
+        tools = STAGE_PROBE_TOOLS + STAGE_ANSWER_TOOLS
     elif remaining == 1 or mode == "execute_or_repair":
         # run_linux/run_complete differ in completion mechanics, not effect
         # intent. Either can perform the required mutation or gate command.
-        choices = [edit_action, write_action, run_action, complete_action]
-    action = {"oneOf": choices}
+        tools = ["edit", "write", "run_linux", "run_complete"]
+    # On a resolved-finding stage a probe must name the unresolved field it
+    # serves; the messages recommend a focus, but the rule admits any
+    # unresolved field: a model may reasonably deepen an observed field
+    # before probing every sibling.
+    findings_mode = "none"
+    finding_fields = []
+    if len(resolved_decision_fields) > 0:
+        findings_mode = "resolved"
+        finding_fields = resolved_decision_fields
+    elif len(decision_fields) > 0:
+        findings_mode = "plain"
+        finding_fields = decision_fields
     return {
-        "type": "object",
-        "properties": {
-            "actions": {
-                "type": "array",
-                "items": action,
-                "minItems": 1,
-                "maxItems": 1,
-            },
-        },
-        "required": ["actions"],
-        "additionalProperties": False,
+        "tools": tools,
+        "probe_targets": unresolved_decision_fields if len(resolved_decision_fields) > 0 else None,
+        "capability_targets": capability_probe_fields,
+        "resolvable": observed_probe_fields,
+        "unknown_fields": unresolved_decision_fields if len(resolved_decision_fields) > 0 else None,
+        "findings_mode": findings_mode,
+        "finding_fields": finding_fields,
     }
+
+
+def stage_agent_action_tool(action):
+    if isinstance(action, StageFinal):
+        return "final"
+    return action.tool
+
+
+def stage_agent_check_names(problems, label, values, allowed, max_length):
+    if values is None:
+        return
+    for key, text in values.items():
+        if key not in allowed:
+            problems.append(label + " names `" + key + "`, which is not one of " + json_dumps(allowed))
+        elif len(text) == 0 or len(text) > max_length:
+            problems.append(label + "[" + key + "] must be 1 to " + str(max_length) + " characters")
+
+
+def stage_agent_check_turn(rules, turn):
+    """Problems with this answer under the step's rules; [] when it may run."""
+    problems = []
+    action = turn.actions[0]
+    tool = stage_agent_action_tool(action)
+    if tool not in rules["tools"]:
+        return ["tool `" + tool + "` is not allowed now; choose one of " + json_dumps(rules["tools"])]
+    if tool in STAGE_PROBE_TOOLS or tool == "ensure_command":
+        targets = rules["probe_targets"]
+        if tool == "ensure_command":
+            targets = rules["capability_targets"]
+        if targets is None:
+            if action.for_field is not None:
+                problems.append("for_field is only used on a stage with findings to resolve; remove it")
+        elif action.for_field is None:
+            problems.append("this probe must name the unresolved field it serves: for_field, one of " + json_dumps(targets))
+        elif action.for_field not in targets:
+            problems.append("for_field `" + action.for_field + "` is not an open field; use one of " + json_dumps(targets))
+    if tool != "edit":
+        if action.resolves is not None and len(rules["resolvable"]) == 0:
+            problems.append("resolves is only allowed for a field with a retained probe observation; none is observed yet, so remove it")
+        else:
+            stage_agent_check_names(problems, "resolves", action.resolves, rules["resolvable"], 2048)
+    if tool in STAGE_ANSWER_TOOLS:
+        if action.unknown is not None and rules["unknown_fields"] is None:
+            problems.append("unknown is only used on a stage with findings to resolve; remove it")
+        else:
+            stage_agent_check_names(problems, "unknown", action.unknown, rules["unknown_fields"] or [], 1024)
+        answer = action.final if tool == "final" else action.input
+        findings = answer.findings
+        fields = rules["finding_fields"]
+        if rules["findings_mode"] == "none":
+            if findings is not None:
+                problems.append("this stage records no findings; remove findings")
+        elif findings is None:
+            if rules["findings_mode"] == "plain":
+                problems.append("findings must give each of " + json_dumps(fields))
+        else:
+            for field in fields:
+                if field not in findings:
+                    problems.append("findings is missing `" + field + "`")
+            for field, value in findings.items():
+                if field not in fields:
+                    problems.append("findings names `" + field + "`, which is not one of " + json_dumps(fields))
+                elif rules["findings_mode"] == "resolved" and not isinstance(value, StageFinding):
+                    problems.append("findings[" + field + "] must be {state, value, basis}")
+                elif rules["findings_mode"] == "plain" and isinstance(value, StageFinding):
+                    problems.append("findings[" + field + "] must be a string")
+                elif rules["findings_mode"] == "plain" and (len(value) == 0 or len(value) > 2048):
+                    problems.append("findings[" + field + "] must be 1 to 2048 characters")
+    return problems
+
+
+def stage_agent_plain(value):
+    """An answer record as the plain dict the dispatcher reads, without unset fields."""
+    if isinstance(value, dict):
+        plain = {}
+        for key, item in value.items():
+            if item is not None:
+                plain[key] = stage_agent_plain(item)
+        return plain
+    if isinstance(value, list):
+        return [stage_agent_plain(item) for item in value]
+    return value
 
 
 def stage_agent_diagnostic_stream(outcome, field, tail_field, limit):
@@ -924,31 +876,28 @@ def stage_agent_remember(step, action, outcome, evidence):
 
 
 def agent_loop(step):
+    rules = stage_agent_action_rules(step)
+
+    def check(turn):
+        return stage_agent_check_turn(rules, turn)
+
     try:
-        inference = model_infer(
+        turn = model.ask(
             stage_agent_messages(step),
-            stage_agent_action_schema(step),
+            output=StageTurn,
+            system=stage_agent_schema_prompt(step),
+            validate=check,
             retries=1,
-            repair_prompt=(
-                "Use the allowed alternatives and nearest-branch details in "
-                "the validation error. Preserve the intended action only if "
-                "it is currently allowed; otherwise choose an allowed action. "
-                "Use the canonical tool/input nesting exactly. For read, use "
-                "tail_bytes for a byte tail or start_line/end_line for lines; "
-                "the ambiguous option tail is not valid. Do not resend an "
-                "unchanged invalid field or option."
-            ),
-            schema_prompt=stage_agent_schema_prompt(step),
             model_class="agent",
             max_output_tokens=768,
         )
     except Exception as error:
-        action = {"tool": "model_infer", "input": {}}
+        action = {"tool": "model.ask", "input": {}}
         error_text = json_dumps(error)
         outcome = {
             "ok": False,
             "kind": "model_schema_error",
-            "tool": "model_infer",
+            "tool": "model.ask",
             "message": (
                 slice(error_text, 0, 384)
                 + "\n... validation detail tail ...\n"
@@ -956,9 +905,10 @@ def agent_loop(step):
             ),
         }
         return stage_agent_remember(
-            step, action, outcome, ["runtime:model_infer_validation"]
+            step, action, outcome, ["runtime:model_ask_validation"]
         )
-    action = inference.value["actions"][0]
+    transition_id = model.last.transition_ids[-1]
+    action = stage_agent_plain(json_loads(json_dumps(turn.actions[0])))
     decision = None
     if get(action, "tool", "") == "decide":
         decision = action["input"]
@@ -973,7 +923,7 @@ def agent_loop(step):
             "findings": get(decision, "findings", {}),
             "probe_resolutions": get(action, "resolves", {}),
             "unknown_findings": get(action, "unknown", get(decision, "unknown", {})),
-            "transition_id": inference.response.transition_id,
+            "transition_id": transition_id,
         }
     elif final is not None:
         outcome = {
@@ -983,7 +933,7 @@ def agent_loop(step):
             "findings": get(final, "findings", {}),
             "probe_resolutions": get(action, "resolves", {}),
             "unknown_findings": get(action, "unknown", get(final, "unknown", {})),
-            "transition_id": inference.response.transition_id,
+            "transition_id": transition_id,
         }
     else:
         outcome = stage_agent_dispatch(action)
@@ -998,5 +948,5 @@ def agent_loop(step):
         step,
         action,
         outcome,
-        ["transition:" + inference.response.transition_id],
+        ["transition:" + transition_id],
     )

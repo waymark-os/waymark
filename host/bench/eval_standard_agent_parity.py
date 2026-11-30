@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
-"""Compare two standard Stone controllers (by default V14 and V15) on the
-same tasks, each run as a Gateway attempt.
+"""Compare two standard Stone controllers (--old and --new, V15 by default)
+on the same tasks, each run as a Gateway attempt.
+
+History: this was written to compare V14 (examples/scripts/
+standard_attempt_agent.stone) with V15; V15 matched V14 on all 12 scripted
+attempts. V14 has since been retired together with the model_infer builtin,
+so the current waymark no longer admits it and there is no default --old.
+To repeat the V14 comparison, use the last commit that had both, e.g.
+  git show e2da642:examples/scripts/standard_attempt_agent.stone > v14.stone
+and pass --old v14.stone --waymark-bin <waymark built at e2da642>.
 
 Scripted mode (default) replays fixed model answers from a small local
 OpenAI-compatible server that records every request, so both controllers
@@ -34,7 +42,6 @@ import eval_standard_agent_run_cleanup as cleanup  # noqa: E402
 import eval_standard_agent_runtime_owned_run as owned  # noqa: E402
 
 DEFAULT_GATEWAY = ROOT.parent / "waymark-gateway/target/debug/waymark-gateway"
-DEFAULT_OLD = ROOT / "examples/scripts/standard_attempt_agent.stone"
 DEFAULT_NEW = ROOT / "examples/scripts/standard_attempt_agent_v15.stone"
 
 
@@ -384,9 +391,9 @@ def summarize(payload: dict[str, Any], gw: list[str], data: Path) -> dict[str, A
 
 # ---------------------------------------------------------------------------
 
-# The error code is reported but not compared: an answer that cannot be
-# repaired ends V14 with model_infer's model_schema_validation_failed and V15
-# with model.ask's ModelOutputError.
+# The error code is reported but not compared: in the V14 comparison an answer
+# that could not be repaired ended V14 with model_infer's
+# model_schema_validation_failed and V15 with model.ask's ModelOutputError.
 COMPARED = ["ok", "answer", "completion", "model_calls", "commands", "gateway_errors",
             "memory_writes", "files", "ops", "control"]
 
@@ -394,7 +401,8 @@ COMPARED = ["ok", "answer", "completion", "model_calls", "commands", "gateway_er
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tasks", nargs="*", help="task names (default: all)")
-    parser.add_argument("--old", type=Path, default=DEFAULT_OLD)
+    parser.add_argument("--old", type=Path, required=True,
+                        help="controller to compare against --new (no default since V14 was retired)")
     parser.add_argument("--new", type=Path, default=DEFAULT_NEW)
     parser.add_argument("--live", action="store_true", help="run the live tasks against a real model")
     parser.add_argument("--live-base-url", default="http://127.0.0.1:8080/v1")

@@ -60,7 +60,7 @@ if lifecycle.controller_run_count == 1:
 else:
     state = fixture_recovery_state()
     state = standard_reconcile_active_runs(state, options)
-    recovered = map(lambda active: active.run_id, state.active_runs)
+    recovered = map(lambda active: active["run_id"], state["active_runs"])
     state = standard_reap_active_runs(state, options)
     authoritative = attempt_inspect(
         include_details=False,
@@ -72,11 +72,11 @@ else:
         "recovered": recovered,
         "remaining": authoritative.active_runs,
         "metrics": {
-            "run_reconciliations": state.run_reconciliations,
-            "recovered_active_runs": state.recovered_active_runs,
-            "run_termination_calls": state.run_termination_calls,
-            "run_completions": state.run_completions,
-            "active_runs": len(state.active_runs),
+            "run_reconciliations": state["run_reconciliations"],
+            "recovered_active_runs": state["recovered_active_runs"],
+            "run_termination_calls": state["run_termination_calls"],
+            "run_completions": state["run_completions"],
+            "active_runs": len(state["active_runs"]),
         },
         "memory": context_read(keys=["progress.active_runs"], limit=1),
     })
@@ -94,7 +94,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--standard-source",
         type=Path,
-        default=ROOT / "examples/scripts/standard_attempt_agent.stone",
+        default=ROOT / "examples/scripts/standard_attempt_agent_v15.stone",
     )
     parser.add_argument("--image", default="python:3.12")
     parser.add_argument("--timeout", type=float, default=120.0)

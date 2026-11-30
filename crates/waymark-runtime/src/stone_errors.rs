@@ -206,7 +206,7 @@ pub(crate) fn builtin_call_raises(name: &str, has_expect: bool) -> Option<&'stat
         "run" | "run_complete" if has_expect => RUN_EXPECT_RAISES,
         "run" | "run_complete" | "run_tests" => RUN_RAISES,
         "must_run" => RUN_EXPECT_RAISES,
-        "model_call" | "model_infer" | "start_daemon" | "stop_daemon" | "daemon_status"
+        "model_call" | "start_daemon" | "stop_daemon" | "daemon_status"
         | "wait_port" | "wait_for" => SERVICE_RAISES,
         _ if name.starts_with("attempt")
             || name.starts_with("env_")

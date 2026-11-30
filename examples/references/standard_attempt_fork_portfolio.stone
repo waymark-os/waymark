@@ -1,7 +1,7 @@
-# Forked-portfolio extension for standard_attempt_agent.stone.
+# Forked-portfolio extension for standard_attempt_agent_v15.stone.
 #
 # This file is intentionally a small visible control-flow layer. The benchmark
-# driver admits the definitions from standard_attempt_agent.stone, then this
+# driver admits the definitions from standard_attempt_agent_v15.stone, then this
 # extension, as one Stone module because Stone does not yet have imports.
 #
 # Extension points:
@@ -85,7 +85,7 @@ def portfolio_materialize_strategy(strategy):
 
 
 def portfolio_read_only_dispatch(action, options):
-    if action["tool"] == "read":
+    if action.tool == "read":
         return standard_shell_dispatch(action, options)
     return {
         "ok": False,
