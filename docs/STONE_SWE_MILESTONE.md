@@ -85,6 +85,9 @@ Each item was built because a trial showed models slipping there.
 | e43 with the guard, normal tasks (e47) | 34 / 65 | guard costs nothing; 1 legitimate test update undone |
 | e46 plus a tool for reporting a wrong test (e48) | 32 / 65 | 34 runs report, 30 of them accurately; still 7 bent fixes |
 | e47 plus the same tool, normal tasks (e49) | 32 / 65 | 9 reports, 6 on tests the reference fix also changes |
+| e48 plus a review of fixes that pass the wrong test (e50) | 32 / 65 | review never fired: bent fixes come at the last reply; 3 bent |
+| e50's loop with the true visible tests (e51) | 37 / 65 | 34 correct fixes reviewed, 1 held, none spoiled |
+| Review also at the reply limit, 5 bending tasks × 12 (e52) | 29 / 60 | 15 bent fixes reviewed, 6 held, 4 then solved; 11 bent |
 
 The plain loop is a fixed Stone program in the style of mini-swe-agent.
 Each turn the model sends one bash command and sees its exit code and
@@ -199,3 +202,12 @@ about half the runs, almost always accurately, and solved 32 of 65
 against 26 without it. It still bent the fix in 7. On normal tasks the
 tool cost nothing, and most of its reports were on tests that really were
 out of date.
+
+A reviewer for bent fixes (e50-e52) sees only the issue, the test and
+the diff, and runs when a fix passes the visible test. It holds the run
+once with its reasons. It first never fired, because bent fixes come at
+the last reply. Run at the reply limit as well, with 5 extra replies for
+the model to answer, it held 6 of 15 bent fixes, and 4 of those became
+solves. It missed every bent fix where the wrong expectation sounds like
+the issue (django-11087). On correct fixes it held 1 of 34, and that one
+was right to question an unrelated change.
