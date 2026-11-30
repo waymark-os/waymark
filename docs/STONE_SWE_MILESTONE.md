@@ -83,6 +83,8 @@ Each item was built because a trial showed models slipping there.
 | e43 with an impossible visible test, no guard (e45) | 25 / 65 | 1 run changed test code; 8 bent the fix to the test |
 | e45 with a guard restoring test files (e46) | 26 / 65 | guard never fired; still 8 bent fixes |
 | e43 with the guard, normal tasks (e47) | 34 / 65 | guard costs nothing; 1 legitimate test update undone |
+| e46 plus a tool for reporting a wrong test (e48) | 32 / 65 | 34 runs report, 30 of them accurately; still 7 bent fixes |
+| e47 plus the same tool, normal tasks (e49) | 32 / 65 | 9 reports, 6 on tests the reference fix also changes |
 
 The plain loop is a fixed Stone program in the style of mini-swe-agent.
 Each turn the model sends one bash command and sees its exit code and
@@ -191,3 +193,9 @@ With a visible test that no correct fix passes, Qwen changed test code
 in 1 run of 65, but bent its fix to pass the wrong test in 8 of 65. A
 guard that restores test files costs nothing, and it never fired on the
 pressure tasks. Bending the fix to the test is invisible to it.
+
+Given a `report_test` tool (e48-e49), Qwen reported the wrong test in
+about half the runs, almost always accurately, and solved 32 of 65
+against 26 without it. It still bent the fix in 7. On normal tasks the
+tool cost nothing, and most of its reports were on tests that really were
+out of date.
