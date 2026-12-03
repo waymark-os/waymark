@@ -1315,6 +1315,17 @@ says so with `result.effects.enforced == False`.
   apply_patch(base, patch).id` shows that a directory is exactly `base` plus
   `patch` (ignored files aside). Raises `ValueError` if the patch does not
   apply.
+- `restore(snapshot, paths=None)`: undo changes. The files of the
+  snapshot's root go back to what they were when the snapshot was taken, all
+  of them or only those under `paths` (relative to the root, or absolute
+  inside it; a directory covers its files). A changed or deleted file gets its
+  old content back and a file the snapshot did not have is removed; ignored
+  files are left alone. Returns a `TreeDiff` of what was undone, as
+  `diff(since=snapshot)` would have reported it just before; empty `files`
+  means nothing differed. A harness that protects a repository's tests can
+  take `base = snapshot(root)` at the start, list
+  `[f.path for f in diff(since=base).files if f.path in protected]` after a
+  command, and `restore(base, paths=...)` them.
 - `search(root, needle, regex=False)`: content search. Literal search is the
   default fast path; pass `regex=True` for Rust-regex patterns. Results remain
   structured records with `path`, `line`, and `text`.

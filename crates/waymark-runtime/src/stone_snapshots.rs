@@ -26,7 +26,9 @@ use crate::stone_eval::stone_typed_error;
 pub(crate) const STORE_ENV: &str = "WAYMARK_SNAPSHOT_STORE";
 
 /// `sh -c SCRIPT waymark-snapshot OP ROOT [BASE [SINCE TO]]` with OP `save`,
-/// `diff`, or `apply`; patch text, if any, on stdin. Exit 2: setup problem;
+/// `diff`, or `apply`, or `sh -c SCRIPT waymark-snapshot restore ROOT BASE
+/// [PATH...]`; patch text, if any, on stdin. `restore` prints what it is about
+/// to undo in `diff`'s format, then puts the files back. Exit 2: setup problem;
 /// 3: a snapshot is not in the store; 4: the patch does not apply. Output
 /// starts with the root and a tree id.
 pub(crate) const SCRIPT: &str = r#"set -e
@@ -37,7 +39,8 @@ root=$(cd "$root" && pwd -P)
 store=${WAYMARK_SNAPSHOT_STORE:-${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/waymark/snapshots.git}
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 unset GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES
-if [ ! -f "$store/HEAD" ]; then mkdir -p "$store" && git init -q --bare "$store" || { echo "could not create the snapshot store $store" >&2; exit 2; }; fi
+# Two first uses at once both create the store; the one that loses waits for the other's.
+if [ ! -f "$store/HEAD" ]; then mkdir -p "$store" && { git init -q --bare "$store" 2>/dev/null || { sleep 1; git -C "$store" rev-parse --git-dir >/dev/null 2>&1; }; } || { echo "could not create the snapshot store $store" >&2; exit 2; }; fi
 export GIT_DIR="$store" GIT_WORK_TREE="$root"
 key=$(printf %s "$root" | git hash-object --stdin)
 export GIT_INDEX_FILE="$store/index-$key"
@@ -79,6 +82,17 @@ apply)
     git update-ref "refs/snapshots/$tree" "$tree"
   fi
   printf '%s\n%s\n' "$root" "$tree" ;;
+restore)
+  need "$base"; shift 3
+  save
+  printf '%s\n%s\n' "$root" "$tree"
+  git diff-tree -r -z --no-renames --name-status "$base" "$tree" -- "$@"; printf '\n'
+  git diff-tree -r -p --binary --no-renames "$base" "$tree" -- "$@"
+  build="$store/build-$$"; trap 'rm -f "$build"' EXIT
+  GIT_INDEX_FILE="$build" git read-tree "$base"
+  git diff-tree -r -z --no-renames --name-only --diff-filter=MDT "$base" "$tree" -- "$@" | GIT_INDEX_FILE="$build" git checkout-index -f -z --stdin
+  git diff-tree -r -z --no-renames --name-only --diff-filter=A "$base" "$tree" -- "$@" | (cd "$root" && xargs -0 rm -f --)
+  save ;;
 *)
   echo "unknown snapshot step $op" >&2; exit 2 ;;
 esac

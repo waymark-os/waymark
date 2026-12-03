@@ -1006,6 +1006,28 @@ change = diff(since=base)
         aliases: &[],
     },
     StoneHelpEntry {
+        name: "restore",
+        signature: "restore(snapshot: Snapshot, paths: list[str]? = None) -> TreeDiff",
+        use_when: "Use to undo changes: put the files of the snapshot's directory back as they were when the snapshot was taken, all of them or only those under paths (relative to the snapshot's root, or absolute inside it; a directory covers the files in it). A changed or deleted file gets its old content back, and a file the snapshot did not have is removed. Files the tree's .gitignore ignores are left alone. Returns what was undone, as diff(since=snapshot) would have listed it just before: files (path, change) and patch; an empty files list means nothing differed.",
+        examples: &[
+            r#"write_text("keep.txt", "original\n")
+base = snapshot()
+write_text("keep.txt", "changed\n")
+write_text("extra.txt", "new\n")
+undone = restore(base, paths=["keep.txt"])
+[[f.path, f.change] for f in undone.files], read_text("keep.txt"), exists("extra.txt")"#,
+            r#"base = snapshot()
+write_text("scratch.txt", "x\n")
+undone = restore(base)
+[[f.path, f.change] for f in undone.files], exists("scratch.txt"), snapshot().id == base.id"#,
+        ],
+        avoid: &[
+            "restore() changes files; to see what changed without undoing it, use diff(since=snapshot).",
+            "Do not restore a whole tree when you mean a few files; pass paths=.",
+        ],
+        aliases: &[],
+    },
+    StoneHelpEntry {
         name: "search",
         signature: "search(root: str, needle: str, regex: bool = False) -> list[record]",
         use_when: "Use for bounded recursive literal or regex text search across UTF-8 files. Results include path, line, and matching text.",

@@ -76,6 +76,7 @@ pub(crate) fn host_record_result(builtin: &str) -> Option<&'static str> {
         "run" | "must_run" | "run_wait" | "run_complete" | "run_terminate" | "last_result" => "RunResult",
         "run_tests" => "TestRun",
         "snapshot" | "apply_patch" => "Snapshot",
+        "restore" => "TreeDiff",
         "start_daemon" | "daemon_status" | "stop_daemon" => "Daemon",
         "stat" => "FileStat",
         "message" => "Message",

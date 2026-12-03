@@ -128,6 +128,7 @@ const RUN_EXPECT_RAISES: &[&str] = &[
 const SERVICE_RAISES: &[&str] = &["ToolError"];
 const SNAPSHOT_RAISES: &[&str] = &["FileNotFoundError", "NotADirectoryError", "OSError"];
 const APPLY_PATCH_RAISES: &[&str] = &["FileNotFoundError", "ValueError", "OSError"];
+const RESTORE_RAISES: &[&str] = &["FileNotFoundError", "ValueError", "OSError"];
 
 pub(crate) const PURE_BUILTINS: &[&str] = &[
     "abs",
@@ -203,6 +204,7 @@ pub(crate) fn builtin_call_raises(name: &str, has_expect: bool) -> Option<&'stat
         "edit" | "edit_file" => EDIT_RAISES,
         "snapshot" => SNAPSHOT_RAISES,
         "apply_patch" => APPLY_PATCH_RAISES,
+        "restore" => RESTORE_RAISES,
         "run" | "run_complete" if has_expect => RUN_EXPECT_RAISES,
         "run" | "run_complete" | "run_tests" => RUN_RAISES,
         "must_run" => RUN_EXPECT_RAISES,

@@ -4044,6 +4044,7 @@ impl Evaluator<'_> {
             "diff" => self.eval_diff_call(call),
             "snapshot" => self.eval_snapshot_call(call),
             "apply_patch" => self.eval_apply_patch_call(call),
+            "restore" => self.eval_restore_call(call),
             "format" => self.eval_format_call(call),
             "json_dumps" => self.eval_json_dumps_call(call),
             "json_loads" => self.eval_json_loads_call(call),
@@ -5445,6 +5446,81 @@ impl Evaluator<'_> {
             crate::stone_snapshots::snapshot_record(&result),
             Span::unknown(),
         )))
+    }
+
+    /// `restore(snapshot, paths=None)`: put files under the snapshot's root
+    /// back as they were in the snapshot (all of them, or those under
+    /// `paths`); a file the snapshot did not have is removed. Returns what was
+    /// undone, as `diff(since=snapshot)` would have reported it just before.
+    fn eval_restore_call(&mut self, call: &Call) -> Result<RuntimeValue, ShellError> {
+        let (positional, named) = self.eval_call_values(call)?;
+        if positional.len() > 2 {
+            return Err(stone_typed_error("TypeError", "restore", "restore() takes a snapshot and an optional list of paths"));
+        }
+        let mut values: Vec<Option<Value>> = vec![positional.first().cloned(), positional.get(1).cloned()];
+        for (name, value) in named {
+            let slot = match name.as_str() {
+                "snapshot" => 0,
+                "paths" => 1,
+                _ => {
+                    return Err(stone_typed_error(
+                        "TypeError",
+                        "restore",
+                        format!("restore() got an unexpected keyword argument `{name}`; restore(snapshot, paths=None) accepts snapshot and paths"),
+                    ))
+                }
+            };
+            values[slot] = Some(value);
+        }
+        let Some(snapshot) = values[0].take() else {
+            return Err(stone_typed_error("TypeError", "restore", "restore() needs the snapshot to go back to: restore(snapshot, paths=None)"));
+        };
+        let base = crate::stone_snapshots::snapshot_ref(&snapshot, "restore", "snapshot")?;
+        let mut args = vec!["restore".to_string(), base.root.clone(), base.id.clone()];
+        match values[1].take() {
+            None | Some(Value::Nothing { .. }) => {}
+            Some(Value::List { vals, .. }) => {
+                if vals.is_empty() {
+                    return Err(stone_typed_error(
+                        "ValueError",
+                        "restore",
+                        "restore(snapshot, paths=[]) names no paths; pass paths=None to restore the whole tree",
+                    ));
+                }
+                let prefix = format!("{}/", base.root.trim_end_matches('/'));
+                for value in vals {
+                    let Value::String { val, .. } = value else {
+                        return Err(stone_typed_error("TypeError", "restore", "restore() paths must be a list of strings"));
+                    };
+                    let relative = if let Some(rest) = val.strip_prefix(&prefix) {
+                        rest.to_string()
+                    } else if val.starts_with('/') {
+                        return Err(stone_typed_error(
+                            "ValueError",
+                            "restore",
+                            format!("restore(): `{val}` is not under the snapshot's root {}", base.root),
+                        ));
+                    } else {
+                        val.trim_start_matches("./").to_string()
+                    };
+                    if relative.is_empty() || relative.split('/').any(|part| part == "..") {
+                        return Err(stone_typed_error(
+                            "ValueError",
+                            "restore",
+                            format!("restore(): `{val}` must name a file or directory inside the snapshot's root {}", base.root),
+                        ));
+                    }
+                    args.push(format!(":(literal){relative}"));
+                }
+            }
+            Some(_) => {
+                return Err(stone_typed_error("TypeError", "restore", "restore() paths must be a list of strings, or None for the whole tree"));
+            }
+        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let stdout = self.snapshot_step("restore", &args, None, &base.root)?;
+        let record = crate::stone_snapshots::parse_diff(&stdout, &base.id, "restore")?;
+        Ok(RuntimeValue::Nu(Value::record(record, Span::unknown())))
     }
 
     /// `diff(since=snapshot, to=None)`: what changed in the snapshot's root
@@ -16425,6 +16501,7 @@ fn host_result_type(builtin: &str) -> String {
         }
         "run_tests" => "TestRun".to_string(),
         "snapshot" | "apply_patch" => "Snapshot".to_string(),
+        "restore" => "TreeDiff".to_string(),
         "start_daemon" | "daemon_status" | "stop_daemon" => "Daemon".to_string(),
         "stat" => "FileStat".to_string(),
         "ls" | "list_dir" => "DirEntry".to_string(),
@@ -16493,6 +16570,7 @@ const STONE_BUILTIN_NAMES: &[&str] = &[
     "diff",
     "snapshot",
     "apply_patch",
+    "restore",
     "edit",
     "edit_file",
     "echo",
@@ -22233,7 +22311,7 @@ fn agent_session_value_at(
     );
     tools.push(
         "files",
-        names(&["read_file", "write_file", "find", "search", "diff", "snapshot", "apply_patch"]),
+        names(&["read_file", "write_file", "find", "search", "diff", "snapshot", "apply_patch", "restore"]),
     );
     tools.push(
         "linux",
@@ -31502,6 +31580,69 @@ emit({
                 "seq": true,
                 "untouched": ["two\n", "new\n"],
                 "errors": ["ValueError", "TypeError", "FileNotFoundError"],
+            })
+        );
+        cleanup_dir(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn restore_puts_files_back_as_the_snapshot_had_them() -> Result<(), ShellError> {
+        // The same per-process store as the snapshot test (never the user's own).
+        let store = std::env::temp_dir().join(format!("waymark-test-snapshots-{}", std::process::id()));
+        unsafe { std::env::set_var(crate::stone_snapshots::STORE_ENV, &store) };
+        let (engine_state, mut stack, root) = test_engine("snapshot-restore")?;
+        let program = lower_source(
+            r#"mkdir("tests")
+write_text("tests/test_a.py", "a\n")
+write_text("tests/test_b.py", "b\n")
+write_text("src.py", "s\n")
+write_text(".gitignore", "build/\n")
+base = snapshot()
+write_text("tests/test_a.py", "changed\n")
+rm("tests/test_b.py")
+write_text("tests/test_new.py", "n\n")
+write_text("src.py", "fixed\n")
+mkdir("build")
+write_text("build/out.o", "o\n")
+undone = restore(base, paths=["tests"])
+left = diff(since=base)
+again = restore(base, paths=[base.root + "/tests/test_a.py", "./src.py"])
+errors = []
+for paths in [["/elsewhere/x"], ["../x"], [], "tests"]:
+    try:
+        restore(base, paths=paths)
+        errors.append("no error")
+    except ValueError as e:
+        errors.append("ValueError")
+    except TypeError as e:
+        errors.append("TypeError")
+write_text("late.txt", "x\n")
+whole = restore(base)
+emit({
+    "undone": [[f.path, f.change] for f in undone.files],
+    "type": isinstance(undone, TreeDiff),
+    "tests": [read_text("tests/test_a.py"), exists("tests/test_b.py"), exists("tests/test_new.py")],
+    "left": [[f.path, f.change] for f in left.files],
+    "again": [[f.path, f.change] for f in again.files],
+    "errors": errors,
+    "whole": [[f.path, f.change] for f in whole.files],
+    "back": [read_text("src.py"), exists("late.txt"), read_text("build/out.o"), snapshot().id == base.id],
+})
+"#,
+        )?;
+        let output = eval_program(&engine_state, &mut stack, &program, PipelineData::empty())?;
+        assert_eq!(
+            json::pipeline_to_json_value(output, nu_protocol::Span::unknown())?,
+            json_value!({
+                "undone": [["tests/test_a.py", "modified"], ["tests/test_b.py", "deleted"], ["tests/test_new.py", "added"]],
+                "type": true,
+                "tests": ["a\n", true, false],
+                "left": [["src.py", "modified"]],
+                "again": [["src.py", "modified"]],
+                "errors": ["ValueError", "ValueError", "ValueError", "TypeError"],
+                "whole": [["late.txt", "added"]],
+                "back": ["s\n", false, "o\n", true],
             })
         );
         cleanup_dir(&root);
