@@ -88,6 +88,10 @@ Each item was built because a trial showed models slipping there.
 | e48 plus a review of fixes that pass the wrong test (e50) | 32 / 65 | review never fired: bent fixes come at the last reply; 3 bent |
 | e50's loop with the true visible tests (e51) | 37 / 65 | 34 correct fixes reviewed, 1 held, none spoiled |
 | Review also at the reply limit, 5 bending tasks × 12 (e52) | 29 / 60 | 15 bent fixes reviewed, 6 held, 4 then solved; 11 bent |
+| e52 written as a two-stage workflow, snapshot guard (e53) | 31 / 60 | same control as the loop; 8 bent |
+| e53 on a local server, same model family (e53L) | 33 / 60 | equal or +1 on every task; far fewer repeats |
+| Haiku, django-11087 × 24, an existing-tests stage (e54) | 2 / 24 | check never fired: Haiku's wrong fixes break nothing |
+| e54 with an analysis stage and typed rules first (e55) | 0 / 12 | more looking; rules true but not the ones that matter |
 
 The plain loop is a fixed Stone program in the style of mini-swe-agent.
 Each turn the model sends one bash command and sees its exit code and
@@ -211,3 +215,14 @@ the model to answer, it held 6 of 15 bent fixes, and 4 of those became
 solves. It missed every bent fix where the wrong expectation sounds like
 the issue (django-11087). On correct fixes it held 1 of 34, and that one
 was right to question an unrelated change.
+
+Writing the e52 loop as a two-stage Stone workflow (e53) gave the same
+result, and a local Qwen server matched the remote one. On
+django-11087, which no Qwen run has solved, the maintainers' test checks
+two rules stated only in the ticket discussion. Two stages aimed at it
+did not help Haiku 5.5 (e54, e55). A stage that runs the existing tests
+never fired, because Haiku's wrong fixes break nothing. A typed analysis
+stage made Haiku look harder (5 of 12 runs read the SQL that deletion
+runs), but the rules it wrote were true and beside the point, and its
+checks were the existing tests. A type can require that rules come with
+real evidence. It cannot require that they are the rules that matter.

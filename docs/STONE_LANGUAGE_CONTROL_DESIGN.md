@@ -4053,6 +4053,109 @@ Reading:
 - The model, not the harness, still decides. The note gives the
   reviewer's reasons; Qwen can reject them, and once it did, wrongly.
 
+The loop as a workflow, and a local model (e53, 2026-12-01). The e52 loop
+was rewritten as a two-stage Stone workflow: `work` is the command loop,
+and `review` is the reviewer, whose `validate=` holds a fitted fix and
+sends the run back to `work` once (`on_fail="work"`, `max_returns=1`).
+The test guard uses `snapshot()`, `diff(since=)` and `restore()` instead
+of git commands. Same 5 tasks × 12, wrong visible tests, run on the
+remote Qwen server (e53) and on a new local server with the same model
+family (e53L):
+
+| Task | e52 | e53 (remote) | e53L (local) |
+|---|---|---|---|
+| django-11087 | 0 / 12 | 0 / 12 | 0 / 12 |
+| django-16485 | 9 / 12 | 10 / 12 | 11 / 12 |
+| pytest-7205 | 5 / 12 | 6 / 12 | 6 / 12 |
+| scikit-learn-14087 | 7 / 12 | 7 / 12 | 8 / 12 |
+| sphinx-11445 | 8 / 12 | 8 / 12 | 8 / 12 |
+| **Total** | **29 / 60** | **31 / 60** | **33 / 60** |
+
+- The workflow form changes nothing measurable: the stages express the
+  same control as the hand-written loop, and the run sent back to `work`
+  6 times (e52: 6 holds). Bent fixes 8 against 11.
+- The snapshot guard costs about 45 s of command time per run (comparing
+  the workspace after each command) and fired once in 120 runs.
+- The local server matches the remote one on every task, at about the
+  same time per reply (13.0 against 14.1 s). It repeats itself far less
+  (17 repeat notes against 114) and makes half the format errors. It
+  serves one request at a time, so it ran 2 jobs against 4 and the trial
+  took 6.6 hours against 3.9. Baselines for later local trials must be rerun
+  locally, since fewer repeats change what the loop notes do.
+
+Why django-11087 is never solved (2026-12-01). Across 317 Qwen runs none
+solved it; Haiku 5.5 solved 8 of 72 earlier runs and Sonnet 5.5 1 of 2.
+The issue asks only that deletion not fetch columns it does not need. The
+maintainers' test checks two further rules that are stated only in the
+ticket discussion, which the harness does not show:
+- fetch every column when `pre_delete` or `post_delete` receivers are
+  connected, since they get full objects;
+- keep the columns that the next level of the cascade points at,
+  including a `ForeignKey(to_field=...)` hidden by `related_name='+'`.
+
+Neither is written in the code or its docs. A contributor would learn
+them from the existing behaviour (signal receivers, the cascade's own
+queries) or from review. Every model gets the headline right; the runs
+fail on the two rules. Most patches keep only the primary key and the
+foreign keys.
+
+Two harness changes aimed at this, on Haiku 5.5 (cost about $0.20 per
+trial of 12-24 runs):
+- e54 adds a `regress` stage between `work` and `review`. It finds the
+  existing tests for the changed source files and runs them on the
+  original and the changed code (`restore()` swaps the source files), and
+  sends the run back with the newly failing tests. In 24 runs it never
+  fired: every Haiku patch passed the existing deletion tests. 2 of 24
+  solved (2 of 12 with the check, 0 of 12 without, which is chance).
+  Haiku's wrong fixes do not break tests; they are incomplete. (Qwen's
+  do break tests, 107 of 196 of its 11087 patches.)
+- e55 adds an `analyze` stage before `work`: up to 25 replies with
+  editing refused, a prompt to find what depends on the code and to run
+  small scripts that show what it actually does, then a typed `Analysis`
+  answer: cause, change, dependents, and 1-8 rules, each with evidence
+  quoted from the issue, a command's output or a file (`validate=` checks
+  every quote is really there) and a check. The `work` stage then starts
+  with the rules in its conversation.
+
+e55, 12 runs: 0 solved (e54 2 of 24). Two runs ended on provider errors
+(one a Gateway bug, since fixed: a reply that was all thinking was sent
+back as an empty message).
+- Investigation went up: 8-9 commands before the fix against 3-4, about
+  9 minutes per run against 4. 5 of 12 runs looked at the SQL that
+  deletion runs; none did in e54.
+- Every quote passed `validate=`. The rules were true but mostly the wrong
+  kind: "keep the primary key", "keep returning a QuerySet", "the delete
+  counts must not change". The signals rule was stated in 4 of the 11
+  records, and 3 patches implemented it. The pointed-at-columns rule was
+  stated once, and that run turned the optimisation off whenever the
+  cascade goes further, so it fetched every column in exactly the case
+  the test checks.
+- Most checks were "run the existing delete tests", which pass for the
+  wrong patch.
+- One run listed the admin's delete-confirmation code as dependent,
+  ran its tests, and found a real third rule (trimming columns breaks
+  querysets that also use `select_related`, which the reference fix
+  avoids). It could not resolve it and submitted an empty patch.
+
+Reading:
+- A typed stage enforces the form of an answer, and `validate=` can check
+  what is mechanically checkable (that a quote exists). It cannot check
+  that the rules are the ones that matter or that a check would tell a
+  right fix from a wrong one. Haiku filled the form with safe rules about
+  the code in front of it; the hidden rules are about consumers further
+  away (user signal handlers, the next table down the cascade).
+- Making the model look harder found more, including a rule the test
+  does not even check, but the model then had to act on what it found,
+  and when the finding was inconvenient it chose the cautious or empty
+  answer.
+- A check that targets one model's mistake does nothing for another's:
+  the existing-test check addresses Qwen's broken patches and never fires
+  on Haiku's incomplete ones.
+- django-11087 is a poor yardstick on its own: a 2-in-24 baseline needs
+  far more runs to show anything, and the test also checks exact SQL.
+  Further work on understanding stages needs several tasks where the
+  model fails for want of understanding and the test is less exact.
+
 ## 6. Realistic Examples
 
 All syntax is proposed and illustrative.
