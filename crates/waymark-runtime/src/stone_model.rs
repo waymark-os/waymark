@@ -330,16 +330,33 @@ pub(super) fn cut_at_output_limit(response: &nu_protocol::Value) -> Option<Strin
     }
 }
 
+/// Finish reasons that mean the provider declined to answer: Anthropic
+/// `refusal`, OpenAI `content_filter`.
+const REFUSAL_REASONS: &[&str] = &["refusal", "content_filter"];
+
+/// The finish reason of a reply the provider declined to give.
+pub(super) fn refused(response: &nu_protocol::Value) -> Option<String> {
+    let nu_protocol::Value::Record { val, .. } = response else {
+        return None;
+    };
+    match val.get("finish_reason") {
+        Some(nu_protocol::Value::String { val, .. }) if REFUSAL_REASONS.contains(&val.as_str()) => Some(val.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 impl TestModel {
     /// A reply starting with `[cut]` comes back with the finish reason of a
-    /// reply cut at the output limit.
+    /// reply cut at the output limit; one starting with `[refusal]`, with the
+    /// finish reason of a refusal.
     pub(super) fn reply(&mut self, request: &JsonValue) -> nu_protocol::Value {
         self.requests.push(request.clone());
         let reply = self.replies.pop_front().unwrap_or_default();
-        let (reply, finish_reason) = match reply.strip_prefix("[cut]") {
-            Some(rest) => (rest.to_string(), "max_tokens"),
-            None => (reply, "stop"),
+        let (reply, finish_reason) = match (reply.strip_prefix("[cut]"), reply.strip_prefix("[refusal]")) {
+            (Some(rest), _) => (rest.to_string(), "max_tokens"),
+            (_, Some(rest)) => (rest.to_string(), "refusal"),
+            _ => (reply, "stop"),
         };
         crate::json::json_to_nu_value(
             json!({

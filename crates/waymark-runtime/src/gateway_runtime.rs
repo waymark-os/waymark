@@ -436,6 +436,7 @@ fn model_provider_error(
             "status": failure.status,
             "retryable": failure.retryable,
             "attempts": attempts,
+            "refused": false,
         }),
         Span::unknown(),
     ))
@@ -3048,6 +3049,7 @@ mod tests {
         assert_eq!(calls, 4);
         let fields = host_error_fields(&error);
         assert_eq!(fields["type"], "ModelProviderError");
+        assert_eq!(fields["refused"], false);
         assert_eq!(fields["status"], 500);
         assert_eq!(fields["retryable"], true);
         assert_eq!(fields["attempts"], 4);

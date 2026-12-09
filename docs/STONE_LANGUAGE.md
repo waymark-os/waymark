@@ -880,7 +880,7 @@ Builtin error types, with their parents:
 | `ExpectationFailed` | `ToolError` | an `expect=` check that was not met, `must_run`, or an `edit` whose old text did not match as required (host only) |
 | `UndeclaredEffect` | `ToolError` | a call that attempted an effect it did not declare (host only; nothing raises it yet) |
 | `ModelOutputError` | `ToolError` | `model.ask(..., output=T)` got no answer of type `T` within its retries (host only) |
-| `ModelProviderError` | `ToolError` | the model provider failed a call: a refusal such as HTTP 400, or a temporary failure (HTTP 429/5xx, a dropped connection) that lasted through 3 retries; fields `status`, `retryable`, `attempts` (host only) |
+| `ModelProviderError` | `ToolError` | the model provider failed a call: a refusal such as HTTP 400, a temporary failure (HTTP 429/5xx, a dropped connection) that lasted through 3 retries, or a `model.ask` reply the model declined to give (finish reason `refusal` or `content_filter`; `refused` is `True`, `status` is `None`, not retried); fields `status`, `retryable`, `attempts`, `refused` (host only) |
 | `ValueError` | `Exception` | bad values, such as `int("x")` |
 | `TypeError` | `Exception` | wrong operand or argument types, such as `1 + "a"` |
 | `LookupError` | `Exception` | |
@@ -1579,8 +1579,11 @@ says so with `result.effects.enforced == False`.
   failure (HTTP 429 or 5xx, a dropped connection) up to 3 times, after 1, 4,
   and 16 seconds; a response that needed retries has `provider_retries`. A
   failure that persists, or a refusal such as HTTP 400, raises
-  `ModelProviderError` with `status` (or `None`), `retryable`, and
-  `attempts`.
+  `ModelProviderError` with `status` (or `None`), `retryable`,
+  `attempts`, and `refused` (`False`). A `model.ask` reply the model declines to give (finish reason
+  `refusal` or `content_filter`) raises `ModelProviderError` with `refused`
+  set to `True` and `status` `None`, instead of returning an empty answer;
+  it is not asked again automatically.
   Without `output=`, `model.ask` returns the reply text. `model` is a value
   bound in every program; functions take it as a `model: Model` parameter.
   Every attempt, including repairs, counts against the model's budget

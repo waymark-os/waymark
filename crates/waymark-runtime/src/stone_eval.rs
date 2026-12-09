@@ -10192,6 +10192,10 @@ impl Evaluator<'_> {
             let response = self.execute_model_request(request, &hooks, &model.meter)?;
             let content = model_response_content(&response)?;
             let transition_id = model_response_transition_id(&response);
+            if let Some(reason) = stone_model::refused(&response) {
+                model.record_last(vec![transition_id], &content, false, &info);
+                return Err(host_error(model_refusal_error(&reason)));
+            }
             if let Some(reason) = stone_model::cut_at_output_limit(&response) {
                 model.record_last(vec![transition_id], &content, false, &info);
                 return Err(host_error(model_output_cut_error(&reason, &content)));
@@ -10221,6 +10225,10 @@ impl Evaluator<'_> {
                 let response = self.execute_model_request(request.clone(), &hooks, &model.meter)?;
                 transition_ids.push(model_response_transition_id(&response));
                 content = model_response_content(&response)?;
+                if let Some(reason) = stone_model::refused(&response) {
+                    model.record_last(transition_ids, &content, false, &info);
+                    return Err(host_error(model_refusal_error(&reason)));
+                }
                 // The same request would be cut again; asking again does not help.
                 if let Some(reason) = stone_model::cut_at_output_limit(&response) {
                     model.record_last(transition_ids, &content, false, &info);
@@ -10296,6 +10304,10 @@ impl Evaluator<'_> {
             let response = self.execute_model_request(request.clone(), &hooks, &model.meter)?;
             transition_ids.push(model_response_transition_id(&response));
             content = model_response_content(&response)?;
+            if let Some(reason) = stone_model::refused(&response) {
+                model.record_last(transition_ids, &content, false, &info);
+                return Err(host_error(model_refusal_error(&reason)));
+            }
             let cut = stone_model::cut_at_output_limit(&response);
             issues = match stone_model::parse_answer(&content) {
                 // Say why, so the repair asks for a shorter answer.
@@ -21751,6 +21763,24 @@ fn model_output_cut_error(reason: &str, answer: &str) -> Value {
     )
 }
 
+/// The `ModelProviderError` for a reply the provider declined to give (its
+/// safety checks stopped it). It is not retried automatically: whether to ask
+/// again is the program's choice.
+fn model_refusal_error(reason: &str) -> Value {
+    json_to_nu_value(
+        json!({
+            "type": "ModelProviderError",
+            "message": format!("the model declined to answer (finish reason `{reason}`); it was not asked again"),
+            "call": "model.ask",
+            "status": JsonValue::Null,
+            "retryable": false,
+            "attempts": 1,
+            "refused": true,
+        }),
+        Span::unknown(),
+    )
+}
+
 /// The `ModelOutputError` a program can catch when the model's answers never
 /// matched the requested type.
 fn model_output_error(ty: &TypeSpec, attempts: i64, issues: &[JsonValue], answer: &str) -> Value {
@@ -25247,6 +25277,21 @@ emit(inc(5))
             assert!(value[0].as_str().unwrap_or("").starts_with("the answer was cut off at the model's output limit (finish reason `max_tokens`)"), "{value}");
             assert_eq!(value[1], json_value!("def f():\n    \"\"\"unterminated"));
             assert_eq!(value[2], json_value!(false));
+            assert_eq!(requests.len(), 1);
+        }
+
+        // A refusal is a ModelProviderError, not an empty answer, and is not asked again.
+        for call in ["model.ask(\"x\", output=str)", "model.ask(\"x\")", "model.ask(\"x\", output=list[str])"] {
+            let (value, requests) = run(
+                &format!("try:\n    a = {call}\n    emit([\"answered\", a])\nexcept ModelProviderError as error:\n    emit([error.refused, error.retryable, error.status, error.message, model.last.ok])\n"),
+                &["[refusal]", "[\"late\"]"],
+            );
+            let value = value?;
+            assert_eq!(value[0], json_value!(true), "{call}: {value}");
+            assert_eq!(value[1], json_value!(false));
+            assert_eq!(value[2], json_value!(null));
+            assert!(value[3].as_str().unwrap_or("").starts_with("the model declined to answer (finish reason `refusal`)"), "{value}");
+            assert_eq!(value[4], json_value!(false));
             assert_eq!(requests.len(), 1);
         }
         Ok(())
